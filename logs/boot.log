@@ -1,30 +1,30 @@
-VM ID: a9754939cabe | Key: a6f4719c
-boot phases (ms): {'copy_disk': 1123.88, 'spawn': 2.57, 'socket': 4.06, 'configure': 1.53, 'instance_start': 33.61, 'guest_ready': 6566.9}
+VM ID: 68c88ded39c7 | Key: f0175d91
+boot phases (ms): {'copy_disk': 129.22, 'spawn': 1.45, 'socket': 4.71, 'configure': 0.99, 'instance_start': 59.96, 'guest_ready': 962.21}
 ===============
-VM ID: 47bb8d046e02 | Key: 43b40443
-boot phases (ms): {'copy_disk': 1046.42, 'spawn': 1.67, 'socket': 11.45, 'configure': 1.2, 'instance_start': 27.51, 'guest_ready': 6934.24}
+VM ID: 65e344bf7931 | Key: 6d9aecc1
+boot phases (ms): {'copy_disk': 123.97, 'spawn': 0.8, 'socket': 18.76, 'configure': 0.76, 'instance_start': 38.97, 'guest_ready': 970.32}
 ===============
-VM ID: 3ab0041f695c | Key: 46c6116e
-boot phases (ms): {'copy_disk': 871.86, 'spawn': 3.29, 'socket': 5.31, 'configure': 1.23, 'instance_start': 25.01, 'guest_ready': 6963.83}
+VM ID: 88f84e0f245f | Key: a9efd986
+boot phases (ms): {'copy_disk': 158.88, 'spawn': 0.96, 'socket': 12.32, 'configure': 1.16, 'instance_start': 55.6, 'guest_ready': 909.21}
 ===============
-VM ID: a8dabce86a64 | Key: 101b3f74
-boot phases (ms): {'copy_disk': 756.34, 'spawn': 2.36, 'socket': 4.86, 'configure': 1.82, 'instance_start': 16.14, 'guest_ready': 6531.0}
+VM ID: 657f23e1caeb | Key: 826d3c36
+boot phases (ms): {'copy_disk': 67.74, 'spawn': 1.05, 'socket': 6.45, 'configure': 0.67, 'instance_start': 13.3, 'guest_ready': 913.89}
 ===============
-VM ID: 8a964860a06f | Key: c68d985c
-boot phases (ms): {'copy_disk': 636.18, 'spawn': 0.87, 'socket': 5.93, 'configure': 1.02, 'instance_start': 15.46, 'guest_ready': 6288.73}
+VM ID: 68fa50bfbd24 | Key: 6c60bc15
+boot phases (ms): {'copy_disk': 68.59, 'spawn': 0.72, 'socket': 81.17, 'configure': 0.96, 'instance_start': 13.77, 'guest_ready': 882.44}
 ===============
-VM ID: 461c8951236a | Key: 221c5923
-boot phases (ms): {'copy_disk': 614.21, 'spawn': 1.02, 'socket': 6.36, 'configure': 1.36, 'instance_start': 15.73, 'guest_ready': 6167.05}
+VM ID: 60b3f0fe7bee | Key: cea18ebe
+boot phases (ms): {'copy_disk': 57.84, 'spawn': 0.67, 'socket': 10.18, 'configure': 0.62, 'instance_start': 13.12, 'guest_ready': 870.46}
 ===============
-VM ID: f1a9c04300dc | Key: 6a7279e7
-boot phases (ms): {'copy_disk': 525.51, 'spawn': 1.52, 'socket': 5.77, 'configure': 0.98, 'instance_start': 12.97, 'guest_ready': 6362.12}
+VM ID: ba6133305fa5 | Key: e89cf1d8
+boot phases (ms): {'copy_disk': 112.72, 'spawn': 0.7, 'socket': 5.15, 'configure': 0.74, 'instance_start': 36.35, 'guest_ready': 904.39}
 ===============
-VM ID: c185040faaa1 | Key: 53b41acf
-boot phases (ms): {'copy_disk': 480.25, 'spawn': 1.32, 'socket': 6.11, 'configure': 0.93, 'instance_start': 10.11, 'guest_ready': 6179.6}
+VM ID: 2e53ffe53769 | Key: 4d30ca3c
+boot phases (ms): {'copy_disk': 71.61, 'spawn': 0.72, 'socket': 10.64, 'configure': 0.67, 'instance_start': 27.18, 'guest_ready': 924.87}
 ===============
-VM ID: 6367f65b2b05 | Key: 0f286c99
-boot phases (ms): {'copy_disk': 346.06, 'spawn': 2.18, 'socket': 4.32, 'configure': 1.39, 'instance_start': 12.77, 'guest_ready': 6292.47}
+VM ID: d0920a58e4ca | Key: 708d59c9
+boot phases (ms): {'copy_disk': 112.72, 'spawn': 1.3, 'socket': 6.38, 'configure': 0.89, 'instance_start': 27.06, 'guest_ready': 944.54}
 ===============
-VM ID: 776cc7f72b8a | Key: dbd497ec
-boot phases (ms): {'copy_disk': 451.73, 'spawn': 1.66, 'socket': 4.9, 'configure': 1.69, 'instance_start': 18.45, 'guest_ready': 6331.84}
+VM ID: 67e77f76e825 | Key: f7f1187e
+boot phases (ms): {'copy_disk': 129.93, 'spawn': 1.13, 'socket': 5.57, 'configure': 1.37, 'instance_start': 42.02, 'guest_ready': 1088.15}
 ===============
