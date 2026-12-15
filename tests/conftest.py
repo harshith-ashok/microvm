@@ -19,9 +19,10 @@ from store import Store  # noqa: E402
 
 
 class Response:
-    def __init__(self, status_code: int, body: bytes) -> None:
+    def __init__(self, status_code: int, body: bytes, headers: dict | None = None) -> None:
         self.status_code = status_code
         self._body = body
+        self.headers = headers or {}
 
     def json(self):
         return json.loads(self._body)
@@ -44,7 +45,7 @@ class ASGIClient:
             "headers": headers, "client": ("test", 0), "server": ("test", 80),
         }
         sent_body, done = False, asyncio.Event()
-        status, chunks = 0, []
+        status, chunks, resp_headers = 0, [], {}
 
         async def receive():
             nonlocal sent_body
@@ -58,19 +59,24 @@ class ASGIClient:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = message["status"]
+                resp_headers.update({k.decode(): v.decode()
+                                    for k, v in message.get("headers", [])})
             elif message["type"] == "http.response.body":
                 chunks.append(message.get("body", b""))
                 if not message.get("more_body"):
                     done.set()
 
         await self.app(scope, receive, send)
-        return Response(status, b"".join(chunks))
+        return Response(status, b"".join(chunks), resp_headers)
 
     async def post(self, url: str, body=None, key: str | None = None) -> Response:
         return await self.request("POST", url, body, key)
 
     async def get(self, url: str) -> Response:
         return await self.request("GET", url)
+
+    async def delete(self, url: str) -> Response:
+        return await self.request("DELETE", url)
 
 
 @dataclass
@@ -97,4 +103,7 @@ def env(monkeypatch, tmp_path) -> Env:
     monkeypatch.setattr(main, "driver", driver)
     monkeypatch.setattr(main, "BOOTS", {})
     monkeypatch.setattr(main, "BOOT_TIMEOUT", 2.0)
+    # capacity tests lower this
+    monkeypatch.setattr(main, "MAX_LIVE", 10_000)
+    monkeypatch.setattr(main, "STOPS", {})
     return Env(client=ASGIClient(main.app), store=store, driver=driver, db_path=db_path)

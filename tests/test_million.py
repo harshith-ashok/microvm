@@ -1,9 +1,17 @@
-"""Load test: create N VMs (default 1,000,000) and check the service holds up.
+"""Load test: create AND delete N VMs (default 1,000,000) and check the service holds up.
+
+Each worker creates a VM and then deletes it, so a million VMs pass through the service
+over its lifetime while the number alive at once stays small (as it must under a capacity cap).
+Keeping a million VMs alive at once is not a realistic setup: the capacity check counts live
+VMs on every create, so it would get slower with every VM that is still running.
 
 Slow, so it is skipped by default. Run it with:
 
     uv run pytest -m slow -s                    # the full million
     MILLION_N=20000 uv run pytest -m slow -s    # a quick rehearsal
+
+This exercises the CONTROL PLANE with the fake driver. It says nothing about how many real
+microVMs a host can run (a million 128 MiB VMs would need ~128 TB of RAM).
 """
 import asyncio
 import itertools
@@ -14,6 +22,7 @@ import sys
 import time
 from array import array
 
+import main
 import pytest
 
 pytestmark = [pytest.mark.anyio, pytest.mark.slow]
@@ -33,10 +42,13 @@ def rss_mb() -> float:
     return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
 
 
-async def test_a_million_vms(env, capsys):
+async def test_a_million_vm_lifecycles(env, capsys, monkeypatch):
     env.driver.latency = 0                      # measure the service, not the sleep
+    # a realistic cap, above the worker count
+    monkeypatch.setattr(main, "MAX_LIVE", WORKERS * 2)
     counter = itertools.count()
     latencies = array("d")
+    delete_latencies = array("d")
     # (key, id) pairs kept to re-check later
     sample_keys: list[tuple[str, str]] = []
     errors: list[int] = []
@@ -49,8 +61,15 @@ async def test_a_million_vms(env, capsys):
             latencies.append((time.perf_counter() - t0) * 1000)
             if r.status_code != 201:
                 errors.append(r.status_code)
-            elif i % 1000 == 0:
-                sample_keys.append((key, r.json()["id"]))
+                continue
+            vm_id = r.json()["id"]
+            if i % 1000 == 0:
+                sample_keys.append((key, vm_id))
+            t0 = time.perf_counter()
+            d = await env.client.delete(f"/vms/{vm_id}")
+            delete_latencies.append((time.perf_counter() - t0) * 1000)
+            if d.status_code != 200 or d.json()["state"] != "stopped":
+                errors.append(d.status_code)
 
     rss_before = rss_mb()
     started = time.perf_counter()
@@ -60,9 +79,11 @@ async def test_a_million_vms(env, capsys):
     # ---- the service must be correct at this size ------------------------------------
     assert not errors, f"{len(errors)} non-201 responses, e.g. {errors[:5]}"
     stats = (await env.client.get("/stats")).json()
-    assert stats["total"] == N and stats["running"] == N
+    assert stats["total"] == N and stats["stopped"] == N and stats["running"] == 0
     # one boot per VM, no duplicates
     assert env.driver.boot_calls == N
+    # nothing leaked across a million cycles
+    assert env.driver.resources == set()
 
     # ---- lookups must stay fast: primary-key reads and unique-key replays -------------
     random.shuffle(sample_keys)
@@ -77,6 +98,7 @@ async def test_a_million_vms(env, capsys):
         replay = await env.client.post("/vms", {"vcpus": 1 + int(key.split("-")[1]) % 4}, key=key)
         replay_ms.append((time.perf_counter() - t0) * 1000)
         assert replay.status_code == 200 and replay.json()["id"] == vm_id
+        assert replay.json()["state"] == "stopped"
     # replays booted nothing
     assert env.driver.boot_calls == N
 
@@ -90,9 +112,11 @@ async def test_a_million_vms(env, capsys):
                 for s in ("", "-wal") if os.path.exists(env.db_path + s)) / 1e6
     report = (
         f"\n=== {N:,} VMs, {WORKERS} concurrent workers ===\n"
-        f"total time           {elapsed:,.1f} s   ({N / elapsed:,.0f} creates/s)\n"
+        f"total time           {elapsed:,.1f} s   ({N / elapsed:,.0f} create+delete cycles/s)\n"
         f"create latency ms    p50={pct(latencies, 50):.1f}  p95={pct(latencies, 95):.1f}  "
         f"p99={pct(latencies, 99):.1f}  max={max(latencies):.0f}\n"
+        f"delete latency ms    p50={pct(delete_latencies, 50):.1f}  p95={pct(delete_latencies, 95):.1f}  "
+        f"p99={pct(delete_latencies, 99):.1f}  max={max(delete_latencies):.0f}\n"
         f"GET by id ms         p50={pct(get_ms, 50):.2f}  p99={pct(get_ms, 99):.2f}   (at {N:,} rows)\n"
         f"replay by key ms     p50={pct(replay_ms, 50):.2f}  p99={pct(replay_ms, 99):.2f}\n"
         f"last list page ms    {last_page_ms:.1f}\n"

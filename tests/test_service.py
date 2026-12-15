@@ -5,7 +5,7 @@ import uuid
 from collections import defaultdict
 
 import pytest
-from store import Store
+from store import InsertResult, Store
 
 pytestmark = pytest.mark.anyio
 
@@ -178,9 +178,10 @@ async def test_state_survives_a_restart(env):
 async def test_database_itself_rejects_a_duplicate_key(env):
     vm = {"id": "a", "state": "running", "vcpus": 1, "mem_mib": 128, "idempotency_key": "k",
           "boot_ms": 1.0, "error": None, "history": []}
-    assert env.store.insert(vm) is True
+    assert env.store.insert(vm, 100) is InsertResult.OK
     # the UNIQUE constraint is the referee
-    assert env.store.insert({**vm, "id": "b"}) is False
+    assert env.store.insert(
+        {**vm, "id": "b"}, 100) is InsertResult.DUPLICATE_KEY
 
 
 # ---- pagination ---------------------------------------------------------------------
