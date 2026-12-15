@@ -1,4 +1,6 @@
 import asyncio
+import os
+import random
 import time
 import uuid
 from enum import Enum
@@ -28,11 +30,13 @@ class FakeDriver:
     def __init__(self) -> None:
         self.fail_next = False
         self.boot_calls = 0
+        self.fail_rate = float(os.environ.get("FAKE_FAIL_RATE", "0"))
+        self.latency = float(os.environ.get("FAKE_LATENCY", "0.05"))
 
     async def boot(self, vm_id: str) -> None:
         self.boot_calls += 1
-        await asyncio.sleep(0.05)
-        if self.fail_next:
+        await asyncio.sleep(self.latency)
+        if self.fail_next or random.random() < self.fail_rate:
             self.fail_next = False
             raise RuntimeError("simulated boot failure")
 
@@ -40,9 +44,9 @@ class FakeDriver:
         await asyncio.sleep(0.01)
 
 
-store = Store()
+store = Store(os.environ.get("MICROVM_DB", "microvm.db"))
 driver = FakeDriver()
-BOOTS: dict[str, asyncio.Task] = {}
+BOOTS: dict[str, asyncio.Task] = {}   # VMs that are booting right now
 app = FastAPI()
 
 
@@ -93,7 +97,7 @@ async def create_vm(body: CreateVM, idempotency_key: str | None = Header(default
             raise HTTPException(
                 status_code=409, detail="Idempotency-Key reused with a different request")
         task = BOOTS.get(existing["id"])
-        if task is not None:
+        if task is not None:                 # first request still booting: wait for it
             await asyncio.shield(task)
         current = store.get(existing["id"])
         return JSONResponse(current, status_code=502 if current["state"] == "failed" else 200)
@@ -106,8 +110,16 @@ async def create_vm(body: CreateVM, idempotency_key: str | None = Header(default
 
 
 @app.get("/vms")
-async def list_vms():
-    return {"vms": store.list()}
+async def list_vms(limit: int = 100, after: int = 0):
+    vms, next_after = store.list(
+        limit=max(1, min(limit, 1000)), after=max(0, after))
+    return {"vms": vms, "next": next_after}
+
+
+@app.get("/stats")
+async def stats():
+    counts = store.counts()
+    return {**{s.value: counts.get(s.value, 0) for s in State}, "total": sum(counts.values())}
 
 
 @app.get("/vms/{vm_id}")
