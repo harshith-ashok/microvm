@@ -39,7 +39,8 @@ class FirecrackerDriver:
     def __init__(self, *, binary: str, kernel: str, rootfs: str, workdir: str,
                  boot_args: str = "keep_bootcon console=ttyS0 reboot=k panic=1",
                  socket_wait: float = 2.0, ready_timeout: float = 10.0, term_grace: float = 1.0,
-                 wait_for: str = "console", disk_strategy: str = "copy", keep_logs: bool = False) -> None:
+                 wait_for: str = "console", disk_strategy: str = "copy", keep_logs: bool = False,
+                 ready_marker: str = READY_MARKER) -> None:
         if wait_for not in ("console", "started"):
             raise ValueError("wait_for must be 'console' or 'started'")
         if disk_strategy not in ("copy", "cp"):
@@ -49,6 +50,7 @@ class FirecrackerDriver:
         self._boot_args = boot_args
         self._socket_wait, self._ready_timeout, self._term_grace = socket_wait, ready_timeout, term_grace
         self._wait_for, self._disk_strategy, self._keep_logs = wait_for, disk_strategy, keep_logs
+        self._ready_marker = ready_marker
         self._handles: dict[str, Handle] = {}
         self._work.mkdir(parents=True, exist_ok=True)
 
@@ -64,6 +66,8 @@ class FirecrackerDriver:
             wait_for=env.get("MICROVM_WAIT_FOR", "console"),
             disk_strategy=env.get("MICROVM_DISK", "copy"),
             keep_logs=env.get("MICROVM_KEEP_LOGS") == "1",
+            boot_args=env.get("MICROVM_BOOT_ARGS", "keep_bootcon console=ttyS0 reboot=k panic=1"),
+            ready_marker=env.get("MICROVM_READY_MARKER", READY_MARKER),
         )
 
     # ---- paths ---------------------------------------------------------------------------
@@ -158,7 +162,7 @@ class FirecrackerDriver:
                 # Output can arrive in pieces of any size (even one character), so a marker can be
                 # split across reads. Search a rolling buffer, never a single chunk.
                 handle.buffer = (handle.buffer + text)[-8192:]
-                if READY_MARKER in handle.buffer:
+                if self._ready_marker in handle.buffer:
                     handle.ready.set()
         finally:
             if log:
@@ -222,7 +226,7 @@ class FirecrackerDriver:
             return
         if exited in done:
             raise DriverError(f"firecracker exited with code {handle.proc.returncode} during boot: {self._tail(handle)}")
-        raise DriverError(f"guest never printed {READY_MARKER!r} within {self._ready_timeout}s: {self._tail(handle)}")
+        raise DriverError(f"guest never printed {self._ready_marker!r} within {self._ready_timeout}s: {self._tail(handle)}")
 
     # ---- stop ----------------------------------------------------------------------------
 

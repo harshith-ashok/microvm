@@ -137,6 +137,18 @@ async def test_login_prompt_that_arrives_one_character_at_a_time_is_still_recogn
         await driver.stop(vm_id)
 
 
+async def test_the_ready_marker_and_boot_args_are_configurable(fc_paths):
+    driver = make_driver(fc_paths, ready_marker="fake-vm login", boot_args="console=ttyS0 quiet loglevel=0")
+    vm_id = new_id()
+    phases = await driver.boot(vm_id)
+    try:
+        assert "guest_ready" in phases
+        body = next(r["body"] for r in requests_seen(fc_paths) if r["path"] == "/boot-source")
+        assert body["boot_args"] == "console=ttyS0 quiet loglevel=0"
+    finally:
+        await driver.stop(vm_id)
+
+
 async def test_started_mode_returns_as_soon_as_instancestart_is_accepted(fc_paths, monkeypatch):
     monkeypatch.setenv("FAKE_FC_BOOT_MS", "1000")
     driver = make_driver(fc_paths, wait_for="started")
