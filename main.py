@@ -82,3 +82,8 @@ async def get_vm(vm_id: str):
     if vm is None:
         raise HTTPException(status_code=404, detail="vm not found")
     return vm
+
+
+@app.get("/vms")
+async def get_vms():
+    return VMS
