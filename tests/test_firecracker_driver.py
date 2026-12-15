@@ -19,7 +19,22 @@ from firecracker_driver import DriverError, FirecrackerDriver
 
 pytestmark = pytest.mark.anyio
 
-FAKE = str(Path(__file__).resolve().parent.parent / "fake_firecracker.py")
+_FAKE_SCRIPT = Path(__file__).resolve().parent.parent / "fake_firecracker.py"
+
+
+def _make_launcher() -> str:
+    """A tiny executable that runs the fake with THIS python. Files that arrive by download or copy
+    often lose their executable bit; building the launcher here means the tests never depend on it."""
+    import stat
+    import tempfile
+    folder = Path(tempfile.mkdtemp(prefix="fakefc-"))
+    launcher = folder / "firecracker"
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{_FAKE_SCRIPT}" "$@"\n')
+    launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(launcher)
+
+
+FAKE = _make_launcher()
 
 
 def new_id() -> str:
@@ -77,15 +92,12 @@ async def test_boot_sends_the_four_requests_in_a_valid_order(driver, fc_paths):
     phases = await driver.boot(vm_id, vcpus=3, mem_mib=256)
     try:
         seen = {r["path"]: r["body"] for r in requests_seen(fc_paths)}
-        assert seen["/machine-config"] == {
-            "vcpu_count": 3, "mem_size_mib": 256}
+        assert seen["/machine-config"] == {"vcpu_count": 3, "mem_size_mib": 256}
         assert seen["/boot-source"]["kernel_image_path"] == fc_paths["kernel"]
         assert "console=ttyS0" in seen["/boot-source"]["boot_args"]
         assert seen["/drives/rootfs"]["is_root_device"] is True
-        assert [r["path"] for r in requests_seen(
-            fc_paths)][-1] == "/actions"   # start comes last
-        assert set(phases) >= {"copy_disk", "spawn", "socket",
-                               "configure", "instance_start", "guest_ready"}
+        assert [r["path"] for r in requests_seen(fc_paths)][-1] == "/actions"   # start comes last
+        assert set(phases) >= {"copy_disk", "spawn", "socket", "configure", "instance_start", "guest_ready"}
     finally:
         await driver.stop(vm_id)
 
@@ -94,8 +106,7 @@ async def test_every_vm_gets_its_own_disk_and_the_base_image_is_untouched(driver
     a, b = new_id(), new_id()
     await asyncio.gather(driver.boot(a), driver.boot(b))
     try:
-        disks = {r["body"]["path_on_host"]
-                 for r in requests_seen(fc_paths) if r["path"] == "/drives/rootfs"}
+        disks = {r["body"]["path_on_host"] for r in requests_seen(fc_paths) if r["path"] == "/drives/rootfs"}
         assert len(disks) == 2 and fc_paths["rootfs"] not in disks
         assert all(Path(d).read_bytes() == b"R" * 4096 for d in disks)
     finally:
@@ -133,8 +144,7 @@ async def test_the_cp_disk_strategy_makes_a_correct_copy(fc_paths):
     vm_id = new_id()
     await driver.boot(vm_id)
     try:
-        disk = next(r["body"]["path_on_host"] for r in requests_seen(
-            fc_paths) if r["path"] == "/drives/rootfs")
+        disk = next(r["body"]["path_on_host"] for r in requests_seen(fc_paths) if r["path"] == "/drives/rootfs")
         assert Path(disk).read_bytes() == b"R" * 4096
     finally:
         await driver.stop(vm_id)
@@ -146,8 +156,7 @@ async def test_stop_kills_the_process_and_removes_every_file(driver, fc_paths):
     vm_id = new_id()
     await driver.boot(vm_id)
     proc = driver._handles[vm_id].proc
-    # socket, disk and pid file exist while it runs
-    assert leftovers(fc_paths)
+    assert leftovers(fc_paths)                      # socket, disk and pid file exist while it runs
     await driver.stop(vm_id)
     assert await died(proc)
     assert leftovers(fc_paths) == []
@@ -157,8 +166,7 @@ async def test_stop_is_idempotent_and_safe_for_a_vm_that_never_existed(driver, f
     vm_id = new_id()
     await driver.boot(vm_id)
     await driver.stop(vm_id)
-    # second time: nothing to do, no error
-    await driver.stop(vm_id)
+    await driver.stop(vm_id)                        # second time: nothing to do, no error
     await driver.stop(new_id())                     # never booted: no error
     assert leftovers(fc_paths) == []
 
@@ -180,8 +188,7 @@ async def test_a_rejected_request_raises_with_firecrackers_message_and_cleans_up
     with pytest.raises(DriverError, match="injected failure"):
         await driver.boot(vm_id)
     proc = driver._handles[vm_id].proc
-    # what the service does after any failed boot
-    await driver.stop(vm_id)
+    await driver.stop(vm_id)                        # what the service does after any failed boot
     assert await died(proc) and leftovers(fc_paths) == []
 
 
@@ -201,10 +208,8 @@ async def test_a_process_that_exits_at_once_fails_fast_with_its_output(fc_paths,
     t0 = time.perf_counter()
     with pytest.raises(DriverError, match="exited with code 1") as err:
         await driver.boot(vm_id)
-    # did not wait out the socket timeout
-    assert time.perf_counter() - t0 < 1.5
-    # the console tail explains why
-    assert "Failed to bind" in str(err.value)
+    assert time.perf_counter() - t0 < 1.5           # did not wait out the socket timeout
+    assert "Failed to bind" in str(err.value)       # the console tail explains why
     await driver.stop(vm_id)
     assert leftovers(fc_paths) == []
 
@@ -245,8 +250,7 @@ async def test_cancelling_a_boot_midway_and_then_stopping_leaves_nothing(fc_path
     driver = make_driver(fc_paths)
     vm_id = new_id()
     task = asyncio.create_task(driver.boot(vm_id))
-    # process is up, API calls are in flight
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(0.3)                        # process is up, API calls are in flight
     proc = driver._handles[vm_id].proc
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -263,11 +267,9 @@ async def test_a_new_driver_can_stop_a_vm_started_by_a_dead_one(fc_paths):
     await old.boot(vm_id)
     proc = old._handles[vm_id].proc
 
-    # a restarted service: it remembers nothing
-    fresh = make_driver(fc_paths)
+    fresh = make_driver(fc_paths)                   # a restarted service: it remembers nothing
     assert vm_id not in fresh._handles
-    # finds the process through its pid file
-    await fresh.stop(vm_id)
+    await fresh.stop(vm_id)                         # finds the process through its pid file
     assert await died(proc)
     assert leftovers(fc_paths) == []
 
@@ -279,8 +281,7 @@ async def test_an_orphan_is_found_even_if_its_pid_file_is_missing(fc_paths):
     vm_id = new_id()
     await old.boot(vm_id)
     proc = old._handles[vm_id].proc
-    # the service died before it wrote the file
-    old._pidfile(vm_id).unlink()
+    old._pidfile(vm_id).unlink()                    # the service died before it wrote the file
 
     await make_driver(fc_paths).stop(vm_id)
     assert await died(proc)
@@ -292,11 +293,9 @@ async def test_a_recycled_pid_is_never_killed(fc_paths):
     bystander = subprocess.Popen(["sleep", "30"])   # some unrelated program
     try:
         driver._pidfile(vm_id).parent.mkdir(parents=True, exist_ok=True)
-        # a stale pid file that now points at it
-        driver._pidfile(vm_id).write_text(str(bystander.pid))
+        driver._pidfile(vm_id).write_text(str(bystander.pid))   # a stale pid file that now points at it
         await driver.stop(vm_id)
-        # still alive: we checked it was ours first
-        assert bystander.poll() is None
+        assert bystander.poll() is None             # still alive: we checked it was ours first
     finally:
         bystander.kill()
         bystander.wait()
@@ -318,14 +317,11 @@ async def test_post_get_delete_with_a_real_process_behind_it(served, fc_paths):
     r = await env.client.post("/vms", {"vcpus": 2, "mem_mib": 192}, key=new_key())
     vm = r.json()
     assert r.status_code == 201 and vm["state"] == "running"
-    # the phase timings are in the history
-    assert "guest_ready" in str(vm["history"][-1])
+    assert "guest_ready" in str(vm["history"][-1])           # the phase timings are in the history
     pid = int(drv._pidfile(vm["id"]).read_text())
     assert (await env.client.get(f"/vms/{vm['id']}")).json()["state"] == "running"
-    machine = next(x for x in requests_seen(fc_paths)
-                   if x["path"] == "/machine-config")["body"]
-    # the request's size reached firecracker
-    assert machine == {"vcpu_count": 2, "mem_size_mib": 192}
+    machine = next(x for x in requests_seen(fc_paths) if x["path"] == "/machine-config")["body"]
+    assert machine == {"vcpu_count": 2, "mem_size_mib": 192}          # the request's size reached firecracker
 
     proc = drv._handles[vm["id"]].proc
     assert proc.pid == pid and proc.returncode is None
@@ -341,15 +337,13 @@ async def test_a_failed_boot_is_a_502_that_carries_firecrackers_reason(served, f
     vm = r.json()
     assert r.status_code == 502 and vm["state"] == "failed"
     assert "injected failure on /drives/rootfs" in vm["error"]
-    # the service cleaned up
-    assert leftovers(fc_paths) == []
+    assert leftovers(fc_paths) == []                                  # the service cleaned up
 
 
 async def test_a_boot_that_exceeds_the_timeout_leaves_no_process_behind(served, fc_paths, monkeypatch):
     env, drv = served
     monkeypatch.setenv("FAKE_FC_MODE", "no_ready")
-    # the SERVICE timeout is what fires
-    monkeypatch.setattr(drv, "_ready_timeout", 30.0)
+    monkeypatch.setattr(drv, "_ready_timeout", 30.0)                  # the SERVICE timeout is what fires
     monkeypatch.setattr(main, "BOOT_TIMEOUT", 0.6)
     r = await env.client.post("/vms", {}, key=new_key())
     assert r.status_code == 502 and "timed out" in r.json()["error"]
@@ -379,12 +373,10 @@ async def test_graceful_shutdown_stops_every_real_process(served, fc_paths):
 
 async def test_recovery_after_a_crash_kills_the_processes_the_old_service_left(served, fc_paths, monkeypatch):
     env, drv = served
-    # "the old service" boots a VM
-    r = await env.client.post("/vms", {}, key=new_key())
+    r = await env.client.post("/vms", {}, key=new_key())              # "the old service" boots a VM
     vm_id = r.json()["id"]
     proc = drv._handles[vm_id].proc
-    # ...then dies; a new one starts
-    monkeypatch.setattr(main, "driver", make_driver(fc_paths))
+    monkeypatch.setattr(main, "driver", make_driver(fc_paths))        # ...then dies; a new one starts
     assert await main.recover() == 1
     assert env.store.get(vm_id)["state"] == "failed"
     assert await died(proc) and leftovers(fc_paths) == []
