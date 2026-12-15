@@ -7,7 +7,7 @@ missing disk, starting without a kernel), and after InstanceStart prints a boot 
 a login prompt on stdout (the serial console).
 
 Behaviour is chosen with environment variables:
-    FAKE_FC_MODE      ok (default) | fail:/some/path | exit_early | no_socket | no_ready | slow_api:<ms>
+    FAKE_FC_MODE      ok (default) | fail:/some/path | exit_early | no_socket | no_ready | slow_chars | slow_api:<ms>
     FAKE_FC_BOOT_MS   delay between InstanceStart and the login prompt (default 30)
     FAKE_FC_LOG       if set, every request received is appended there as one JSON line
 """
@@ -53,7 +53,12 @@ async def main() -> None:
         say("[    0.000000] Booting Linux on physical CPU 0x0000000000")
         await asyncio.sleep(BOOT_MS / 1000)
         say("[    0.031000] Run /sbin/init as init process")
-        if MODE != "no_ready":
+        if MODE == "slow_chars":                      # a real serial console can trickle out one byte at a time
+            for ch in "\nUbuntu 24.04 LTS fake-vm ttyS0\n\nfake-vm login: ":
+                sys.stdout.write(ch)
+                sys.stdout.flush()
+                await asyncio.sleep(0.005)
+        elif MODE != "no_ready":
             say("\nUbuntu 24.04 LTS fake-vm ttyS0\n\nfake-vm login: ")
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -68,8 +73,7 @@ async def main() -> None:
             body = json.loads(await reader.readexactly(length)) if length else {}
             if LOG:
                 with open(LOG, "a") as f:
-                    f.write(json.dumps(
-                        {"sock": sock, "method": method, "path": path, "body": body}) + "\n")
+                    f.write(json.dumps({"sock": sock, "method": method, "path": path, "body": body}) + "\n")
             if MODE.startswith("slow_api:"):
                 await asyncio.sleep(int(MODE.split(":", 1)[1]) / 1000)
 
@@ -82,15 +86,13 @@ async def main() -> None:
                 out = fault("only PUT is supported by the fake")
             elif path == "/boot-source":
                 if not os.path.exists(body.get("kernel_image_path", "")):
-                    out = fault(
-                        "Boot source error: The kernel file cannot be opened: No such file or directory (os error 2)")
+                    out = fault("Boot source error: The kernel file cannot be opened: No such file or directory (os error 2)")
                 else:
                     config["boot"] = body
                     out = reply(204, "No Content")
             elif path.startswith("/drives/"):
                 if not os.path.exists(body.get("path_on_host", "")):
-                    out = fault(
-                        "Drive config error: Unable to create the virtio block device: No such file or directory (os error 2)")
+                    out = fault("Drive config error: Unable to create the virtio block device: No such file or directory (os error 2)")
                 else:
                     config["drive"] = body
                     out = reply(204, "No Content")
@@ -99,8 +101,7 @@ async def main() -> None:
                 out = reply(204, "No Content")
             elif path == "/actions" and body.get("action_type") == "InstanceStart":
                 if "boot" not in config:
-                    out = fault(
-                        "Cannot start microvm without kernel configuration.")
+                    out = fault("Cannot start microvm without kernel configuration.")
                 else:
                     out = reply(204, "No Content")
                     started.set()

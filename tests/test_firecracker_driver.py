@@ -126,6 +126,17 @@ async def test_boot_returns_only_after_the_guest_prints_its_login_prompt(fc_path
         await driver.stop(vm_id)
 
 
+async def test_login_prompt_that_arrives_one_character_at_a_time_is_still_recognised(fc_paths, monkeypatch):
+    monkeypatch.setenv("FAKE_FC_MODE", "slow_chars")        # a real serial console does this
+    driver = make_driver(fc_paths)
+    vm_id = new_id()
+    phases = await driver.boot(vm_id)
+    try:
+        assert "guest_ready" in phases
+    finally:
+        await driver.stop(vm_id)
+
+
 async def test_started_mode_returns_as_soon_as_instancestart_is_accepted(fc_paths, monkeypatch):
     monkeypatch.setenv("FAKE_FC_BOOT_MS", "1000")
     driver = make_driver(fc_paths, wait_for="started")

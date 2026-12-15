@@ -20,8 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 READY_MARKER = "login:"
-# a vm id becomes part of a file name: keep it boring
-ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")     # a vm id becomes part of a file name: keep it boring
 
 
 class DriverError(RuntimeError):
@@ -31,8 +30,7 @@ class DriverError(RuntimeError):
 @dataclass
 class Handle:
     proc: asyncio.subprocess.Process
-    # the last lines the guest printed
-    console: list[str] = field(default_factory=list)
+    buffer: str = ""                                        # the last few KB the guest printed
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     reader: asyncio.Task | None = None
 
@@ -139,12 +137,10 @@ class FirecrackerDriver:
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
             _, err = await proc.communicate()
             if proc.returncode != 0:
-                raise DriverError(
-                    f"copying the disk failed: {err.decode(errors='replace').strip()}")
+                raise DriverError(f"copying the disk failed: {err.decode(errors='replace').strip()}")
         else:
             try:
-                # off the event loop
-                await asyncio.to_thread(shutil.copyfile, self._rootfs, disk)
+                await asyncio.to_thread(shutil.copyfile, self._rootfs, disk)   # off the event loop
             except OSError as exc:
                 raise DriverError(f"copying the disk failed: {exc}") from exc
 
@@ -159,16 +155,17 @@ class FirecrackerDriver:
                 if log:
                     log.write(chunk)
                     log.flush()
-                handle.console.extend(text.splitlines())
-                del handle.console[:-40]               # keep only the tail
-                if READY_MARKER in text or any(READY_MARKER in line for line in handle.console[-3:]):
+                # Output can arrive in pieces of any size (even one character), so a marker can be
+                # split across reads. Search a rolling buffer, never a single chunk.
+                handle.buffer = (handle.buffer + text)[-8192:]
+                if READY_MARKER in handle.buffer:
                     handle.ready.set()
         finally:
             if log:
                 log.close()
 
     def _tail(self, handle: Handle) -> str:
-        lines = [line for line in handle.console if line.strip()][-6:]
+        lines = [line.strip() for line in handle.buffer.replace("\r", "\n").splitlines() if line.strip()][-6:]
         return " | ".join(lines)
 
     async def _wait_for_socket(self, sock: Path, handle: Handle) -> None:
@@ -177,13 +174,10 @@ class FirecrackerDriver:
             if sock.exists():
                 return
             if handle.proc.returncode is not None:      # died before it made the socket: fail now
-                # let the reader collect its last words
-                await asyncio.sleep(0.02)
-                raise DriverError(
-                    f"firecracker exited with code {handle.proc.returncode}: {self._tail(handle)}")
+                await asyncio.sleep(0.02)               # let the reader collect its last words
+                raise DriverError(f"firecracker exited with code {handle.proc.returncode}: {self._tail(handle)}")
             await asyncio.sleep(0.005)
-        raise DriverError(
-            f"the API socket never appeared within {self._socket_wait}s: {self._tail(handle)}")
+        raise DriverError(f"the API socket never appeared within {self._socket_wait}s: {self._tail(handle)}")
 
     async def _put(self, sock: Path, path: str, body: dict, handle: Handle) -> None:
         raw = json.dumps(body).encode()
@@ -192,8 +186,7 @@ class FirecrackerDriver:
         try:
             reader, writer = await asyncio.open_unix_connection(str(sock))
         except OSError as exc:
-            raise DriverError(
-                f"cannot reach the API socket for PUT {path}: {exc}") from exc
+            raise DriverError(f"cannot reach the API socket for PUT {path}: {exc}") from exc
         try:
             writer.write(request)
             await writer.drain()
@@ -211,8 +204,7 @@ class FirecrackerDriver:
             writer.close()
         if not 200 <= status < 300:
             try:
-                message = json.loads(payload).get(
-                    "fault_message", payload.decode())
+                message = json.loads(payload).get("fault_message", payload.decode())
             except ValueError:
                 message = payload.decode(errors="replace")
             raise DriverError(f"PUT {path} returned {status}: {message}")
@@ -229,10 +221,8 @@ class FirecrackerDriver:
         if ready in done:
             return
         if exited in done:
-            raise DriverError(
-                f"firecracker exited with code {handle.proc.returncode} during boot: {self._tail(handle)}")
-        raise DriverError(
-            f"guest never printed {READY_MARKER!r} within {self._ready_timeout}s: {self._tail(handle)}")
+            raise DriverError(f"firecracker exited with code {handle.proc.returncode} during boot: {self._tail(handle)}")
+        raise DriverError(f"guest never printed {READY_MARKER!r} within {self._ready_timeout}s: {self._tail(handle)}")
 
     # ---- stop ----------------------------------------------------------------------------
 
@@ -301,8 +291,7 @@ class FirecrackerDriver:
                 argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
             else:
                 import subprocess
-                out = subprocess.run(
-                    ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+                out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
                 argv = out.strip().encode().split(b" ")
         except OSError:
             return False
