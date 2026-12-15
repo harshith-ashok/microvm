@@ -3,9 +3,11 @@ import time
 import uuid
 from enum import Enum
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+
+from store import Store
 
 
 class State(str, Enum):
@@ -24,10 +26,12 @@ class CreateVM(BaseModel):
 
 class FakeDriver:
     def __init__(self) -> None:
-        self.fail_next = False  # flip to True to test the failure path
+        self.fail_next = False
+        self.boot_calls = 0
 
     async def boot(self, vm_id: str) -> None:
-        await asyncio.sleep(0.05)  # pretend to boot
+        self.boot_calls += 1
+        await asyncio.sleep(0.05)
         if self.fail_next:
             self.fail_next = False
             raise RuntimeError("simulated boot failure")
@@ -36,32 +40,26 @@ class FakeDriver:
         await asyncio.sleep(0.01)
 
 
-VMS: dict[str, dict] = {}
+store = Store()
 driver = FakeDriver()
+BOOTS: dict[str, asyncio.Task] = {}
 app = FastAPI()
 
 
-def set_state(vm: dict, state: State, note: str | None = None) -> None:
-    """The only place a VM's state changes"""
+def record(vm: dict, state: State, note: str | None = None) -> None:
+    """Update state + history in memory. The only place state changes."""
     vm["state"] = state.value
     vm["history"].append(
         {"state": state.value, "at": time.time(), "note": note})
 
 
-@app.post("/vms")
-async def create_vm(body: CreateVM):
-    vm = {
-        "id": uuid.uuid4().hex[:12],
-        "vcpus": body.vcpus,
-        "mem_mib": body.mem_mib,
-        "state": None,
-        "boot_ms": None,
-        "error": None,
-        "history": [],
-    }
-    set_state(vm, State.PENDING)
-    VMS[vm["id"]] = vm
+def set_state(vm: dict, state: State, note: str | None = None) -> None:
+    record(vm, state, note)
+    store.save(vm)
 
+
+async def boot_vm(vm: dict) -> None:
+    """Never raises: a failure ends as state 'failed', so waiters get a clean result."""
     set_state(vm, State.STARTING)
     started = time.perf_counter()
     try:
@@ -69,21 +67,52 @@ async def create_vm(body: CreateVM):
     except Exception as exc:
         vm["error"] = f"{type(exc).__name__}: {exc}"
         set_state(vm, State.FAILED, vm["error"])
-        return JSONResponse(vm, status_code=502)
-
+        return
     vm["boot_ms"] = round((time.perf_counter() - started) * 1000, 1)
     set_state(vm, State.RUNNING)
-    return JSONResponse(vm, status_code=201)
+
+
+@app.post("/vms")
+async def create_vm(body: CreateVM, idempotency_key: str | None = Header(default=None)):
+    vm = {
+        "id": uuid.uuid4().hex[:12],
+        "vcpus": body.vcpus,
+        "mem_mib": body.mem_mib,
+        "idempotency_key": idempotency_key,
+        "state": None,
+        "boot_ms": None,
+        "error": None,
+        "history": [],
+    }
+    record(vm, State.PENDING)
+
+    if not store.insert(vm):
+        # Someone already used this key. Return THEIR vm; never boot a second one.
+        existing = store.get_by_key(idempotency_key)
+        if (existing["vcpus"], existing["mem_mib"]) != (body.vcpus, body.mem_mib):
+            raise HTTPException(
+                status_code=409, detail="Idempotency-Key reused with a different request")
+        task = BOOTS.get(existing["id"])
+        if task is not None:
+            await asyncio.shield(task)
+        current = store.get(existing["id"])
+        return JSONResponse(current, status_code=502 if current["state"] == "failed" else 200)
+
+    task = asyncio.create_task(boot_vm(vm))
+    BOOTS[vm["id"]] = task
+    task.add_done_callback(lambda _t: BOOTS.pop(vm["id"], None))
+    await asyncio.shield(task)
+    return JSONResponse(vm, status_code=502 if vm["state"] == "failed" else 201)
+
+
+@app.get("/vms")
+async def list_vms():
+    return {"vms": store.list()}
 
 
 @app.get("/vms/{vm_id}")
 async def get_vm(vm_id: str):
-    vm = VMS.get(vm_id)
+    vm = store.get(vm_id)
     if vm is None:
         raise HTTPException(status_code=404, detail="vm not found")
     return vm
-
-
-@app.get("/vms")
-async def get_vms():
-    return VMS
