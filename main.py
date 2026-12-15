@@ -29,23 +29,37 @@ class CreateVM(BaseModel):
 class FakeDriver:
     def __init__(self) -> None:
         self.fail_next = False
+        self.hang_boots = False       # boots never finish (to test timeouts)
+        self.fail_stops = False       # stop() raises (to test failed cleanup)
         self.boot_calls = 0
+        self.stop_calls = 0
         self.fail_rate = float(os.environ.get("FAKE_FAIL_RATE", "0"))
         self.latency = float(os.environ.get("FAKE_LATENCY", "0.05"))
+        # What exists on the "host" (the process, the disk copy). In the real driver these
+        # exist from the moment boot starts, so a failed boot must remove them.
+        self.resources: set[str] = set()
 
     async def boot(self, vm_id: str) -> None:
         self.boot_calls += 1
+        self.resources.add(vm_id)
+        if self.hang_boots:
+            await asyncio.sleep(3600)
         await asyncio.sleep(self.latency)
         if self.fail_next or random.random() < self.fail_rate:
             self.fail_next = False
             raise RuntimeError("simulated boot failure")
 
     async def stop(self, vm_id: str) -> None:
-        await asyncio.sleep(0.01)
+        """Must be idempotent: stopping something that is already gone is not an error."""
+        self.stop_calls += 1
+        if self.fail_stops:
+            raise RuntimeError("simulated stop failure")
+        self.resources.discard(vm_id)
 
 
 store = Store(os.environ.get("MICROVM_DB", "microvm.db"))
 driver = FakeDriver()
+BOOT_TIMEOUT = float(os.environ.get("BOOT_TIMEOUT", "5"))   # seconds
 BOOTS: dict[str, asyncio.Task] = {}   # VMs that are booting right now
 app = FastAPI()
 
@@ -62,15 +76,32 @@ def set_state(vm: dict, state: State, note: str | None = None) -> None:
     store.save(vm)
 
 
+async def cleanup(vm_id: str) -> str | None:
+    """Best-effort removal of everything a VM created. Returns an error text, or None if clean."""
+    try:
+        await driver.stop(vm_id)
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 async def boot_vm(vm: dict) -> None:
-    """Never raises: a failure ends as state 'failed', so waiters get a clean result."""
+    """Never raises: every failure ends as state 'failed', after cleanup."""
     set_state(vm, State.STARTING)
     started = time.perf_counter()
     try:
-        await driver.boot(vm["id"])
+        await asyncio.wait_for(driver.boot(vm["id"]), BOOT_TIMEOUT)
     except Exception as exc:
-        vm["error"] = f"{type(exc).__name__}: {exc}"
-        set_state(vm, State.FAILED, vm["error"])
+        if isinstance(exc, asyncio.TimeoutError):
+            reason = f"boot timed out after {BOOT_TIMEOUT}s"
+        else:
+            reason = f"{type(exc).__name__}: {exc}"
+        # remove the half-built VM
+        cleanup_error = await cleanup(vm["id"])
+        if cleanup_error:
+            reason += f" (cleanup also failed: {cleanup_error})"
+        vm["error"] = reason
+        set_state(vm, State.FAILED, reason)
         return
     vm["boot_ms"] = round((time.perf_counter() - started) * 1000, 1)
     set_state(vm, State.RUNNING)

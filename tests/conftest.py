@@ -1,3 +1,9 @@
+"""Test fixtures.
+
+The tests call the FastAPI app *in-process* through a tiny ASGI client (no network,
+no extra packages), so 1,000 concurrent requests cost almost nothing to set up.
+Each test gets a fresh database and a fresh fake driver.
+"""
 import asyncio
 import json
 import os
@@ -90,4 +96,5 @@ def env(monkeypatch, tmp_path) -> Env:
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(main, "driver", driver)
     monkeypatch.setattr(main, "BOOTS", {})
+    monkeypatch.setattr(main, "BOOT_TIMEOUT", 2.0)
     return Env(client=ASGIClient(main.app), store=store, driver=driver, db_path=db_path)
