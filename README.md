@@ -16,10 +16,10 @@ ls -l /dev/kvm
 
 This checks for: 1. Existing support for `/dev/kvm` 2. kvm support for something like `kvm [1]: Hyp mode initialized successfully`
 
-| dmesg says | meaning |
-| --- | --- |
-| `All CPU(s) started at EL2` + `Hyp nVHE mode initialized successfully` | working, `/dev/kvm` exists |
-| `All CPU(s) started at EL1` + `HYP mode not available` | nested virtualization is off. VM was created with the QEMU backend, or the chip is M1/M2 |
+| dmesg says                                                             | meaning                                                                                  |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `All CPU(s) started at EL2` + `Hyp nVHE mode initialized successfully` | working, `/dev/kvm` exists                                                               |
+| `All CPU(s) started at EL1` + `HYP mode not available`                 | nested virtualization is off. VM was created with the QEMU backend, or the chip is M1/M2 |
 
 ---
 
@@ -134,11 +134,11 @@ Config is locked after this. To stop by hand: `reboot` inside the VM, or Ctrl+C 
 
 ### 3.5 Errors seen
 
-| error | cause |
-| --- | --- |
-| `kernel file cannot be opened: No such file or directory` | wrong path (or the `$KERNEL` variable was never set). Relative paths resolve from the folder firecracker was started in |
-| `Unable to create the virtio block device ... No such file or directory` | the `.ext4` disk was never built |
-| `InstanceStart` returns 204 but the boot stops after `crng init done` | started with no root drive. Kernel boots, has nothing to mount |
+| error                                                                    | cause                                                                                                                   |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `kernel file cannot be opened: No such file or directory`                | wrong path (or the `$KERNEL` variable was never set). Relative paths resolve from the folder firecracker was started in |
+| `Unable to create the virtio block device ... No such file or directory` | the `.ext4` disk was never built                                                                                        |
+| `InstanceStart` returns 204 but the boot stops after `crng init done`    | started with no root drive. Kernel boots, has nothing to mount                                                          |
 
 ---
 
@@ -153,11 +153,12 @@ graphical.target reached after 8.314s in userspace.
 ```
 
 > [!NOTE]
-> This is a full Ubuntu with systemd, so 10.5s is far from the 500 ms target. The 500 ms target needs a decision on what "running" means (`InstanceStart` accepted vs guest actually booted). Nested virtualization likely inflates the kernel time too (not measured).
+> This is a full Ubuntu with systemd, so 10.5s is far from the 500 ms target. The 500 ms target needs a decision on what "running" means (`InstanceStart` accepted vs guest actually booted). Nested virtualization likely inflates the kernel time too (not measured). Section 15 has the measured numbers with a minimal image (about 1.1 s).
 
 ---
 
 # Architecture for VM
+
 ```mermaid
 stateDiagram-v2
     [*] --> pending
@@ -215,15 +216,15 @@ git config core.sshCommand "ssh -i ~/.ssh/microvm_deploy -o IdentitiesOnly=yes"
 
 ## 6. The service
 
-Fake driver for now, the real firecracker driver is Step 9.
+Runs on the fake driver by default. The real firecracker driver is in section 11.
 
-| request | success | errors |
-| --- | --- | --- |
-| `POST /vms` + `Idempotency-Key` header | `201` (`200` on a replay) | `422` bad input, `409` key reused with a different body, `502` boot failed, `503` at capacity (`Retry-After: 1`) |
-| `GET /vms/{id}` | `200` | `404` |
-| `DELETE /vms/{id}` | `200` (returns the VM as `stopped`) | `404` |
-| `GET /vms?limit=&after=` | `200` | |
-| `GET /stats` | `200` | |
+| request                                | success                             | errors                                                                                                           |
+| -------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `POST /vms` + `Idempotency-Key` header | `201` (`200` on a replay)           | `422` bad input, `409` key reused with a different body, `502` boot failed, `503` at capacity (`Retry-After: 1`) |
+| `GET /vms/{id}`                        | `200`                               | `404`                                                                                                            |
+| `DELETE /vms/{id}`                     | `200` (returns the VM as `stopped`) | `404`                                                                                                            |
+| `GET /vms?limit=&after=`               | `200`                               |                                                                                                                  |
+| `GET /stats`                           | `200`                               |                                                                                                                  |
 
 ### 6.1 Decisions
 
@@ -282,13 +283,15 @@ The database is the only truth. `POST` reads the final VM back from it, not from
 
 ### 6.5 Config
 
-| env var | default | |
-| --- | --- | --- |
-| `BOOT_TIMEOUT` | `5` | seconds before a boot is given up on |
-| `MAX_LIVE` | `100` | VMs allowed at once |
-| `MICROVM_DB` | `microvm.db` | sqlite file |
-| `FAKE_LATENCY` | `0.05` | fake driver boot time (seconds) |
-| `FAKE_FAIL_RATE` | `0` | fake driver, fraction of boots that fail |
+| env var          | default      |                                          |
+| ---------------- | ------------ | ---------------------------------------- |
+| `BOOT_TIMEOUT`   | `5`          | seconds before a boot is given up on     |
+| `MAX_LIVE`       | `100`        | VMs allowed at once                      |
+| `MICROVM_DB`     | `microvm.db` | sqlite file                              |
+| `FAKE_LATENCY`   | `0.05`       | fake driver boot time (seconds)          |
+| `FAKE_FAIL_RATE` | `0`          | fake driver, fraction of boots that fail |
+
+The real driver has its own settings, see 12.
 
 ---
 
@@ -339,11 +342,11 @@ async def lifespan(_app):
 
 Runs at startup. A VM that is not in a final state belongs to a process that died, and the new process cannot adopt it, so what it left behind is removed:
 
-| found at startup | becomes |
-| --- | --- |
+| found at startup                 | becomes                                       |
+| -------------------------------- | --------------------------------------------- |
 | `pending`, `starting`, `running` | `failed`, error `orphaned by service restart` |
-| `stopping` | `stopped` (the stop it was doing is finished) |
-| cleanup fails | `failed`, error says `cleanup also failed` |
+| `stopping`                       | `stopped` (the stop it was doing is finished) |
+| cleanup fails                    | `failed`, error says `cleanup also failed`    |
 
 Dead VMs stop counting against capacity.
 
@@ -361,35 +364,36 @@ tests/
   test_failures.py   hangs, failed boots, failed cleanup, leaks
   test_lifecycle.py  delete, capacity, shutdown, recovery
   test_million.py    1M VM load test (marked slow)
+  test_firecracker.py  the real driver against a fake firecracker binary (see 13)
 ```
 
 ```bash
-uv run pytest                                # 45 fast tests, ~5 seconds
+uv run pytest                                # 74 fast tests, ~10 seconds
 MILLION_N=20000 uv run pytest -m slow -s     # rehearsal
 uv run pytest -m slow -s                     # the full million
 ```
 
-| scenario | what is asserted |
-| --- | --- |
-| 100 distinct creates | 100 unique VMs, 100 boots |
-| duplicate storm (30 keys x 10) | one VM and one boot per key, one `201` per key |
-| duplicate while first is booting | waits, same id, one boot |
-| same key, different body | `409`, no extra boot |
-| failed boot, retry same key | same failure, no second boot |
-| hung boot | times out, returns fast, nothing left behind |
-| cleanup fails | still `failed`, error says so |
-| 150 creates with failures + hangs | resources on the host == running VMs only |
-| delete | `stopped`, history `pending, starting, running, stopping, stopped`, host clean |
-| delete twice / 10 at once | one stop, every call `200` |
-| delete mid-boot | the waiting `POST` returns `stopped`, never `running`, host clean |
-| **delete racing the end of a boot** (60 rounds) | final state always `stopped`, `running` never appears after `stopping` |
-| capacity (30 creates, cap 10) | 10 x `201`, 20 x `503` with `Retry-After`, 10 boots |
-| replay when full | `200`, new key `503` |
-| delete / failed boot | frees capacity |
-| shutdown (20 running + 10 booting) | all `stopped`, host clean |
-| recovery | one VM per non-final state settled as in 8.3, final ones untouched |
-| lifespan | recovers on the way in, stops everything on the way out |
-| restart | state survives |
+| scenario                                        | what is asserted                                                               |
+| ----------------------------------------------- | ------------------------------------------------------------------------------ |
+| 100 distinct creates                            | 100 unique VMs, 100 boots                                                      |
+| duplicate storm (30 keys x 10)                  | one VM and one boot per key, one `201` per key                                 |
+| duplicate while first is booting                | waits, same id, one boot                                                       |
+| same key, different body                        | `409`, no extra boot                                                           |
+| failed boot, retry same key                     | same failure, no second boot                                                   |
+| hung boot                                       | times out, returns fast, nothing left behind                                   |
+| cleanup fails                                   | still `failed`, error says so                                                  |
+| 150 creates with failures + hangs               | resources on the host == running VMs only                                      |
+| delete                                          | `stopped`, history `pending, starting, running, stopping, stopped`, host clean |
+| delete twice / 10 at once                       | one stop, every call `200`                                                     |
+| delete mid-boot                                 | the waiting `POST` returns `stopped`, never `running`, host clean              |
+| **delete racing the end of a boot** (60 rounds) | final state always `stopped`, `running` never appears after `stopping`         |
+| capacity (30 creates, cap 10)                   | 10 x `201`, 20 x `503` with `Retry-After`, 10 boots                            |
+| replay when full                                | `200`, new key `503`                                                           |
+| delete / failed boot                            | frees capacity                                                                 |
+| shutdown (20 running + 10 booting)              | all `stopped`, host clean                                                      |
+| recovery                                        | one VM per non-final state settled as in 8.3, final ones untouched             |
+| lifespan                                        | recovers on the way in, stops everything on the way out                        |
+| restart                                         | state survives                                                                 |
 
 > [!NOTE]
 > The tests were checked by breaking the code on purpose. Removing the cleanup failed 5 tests, removing the timeout made the run hang, an unconditional state write failed the delete race, no capacity check failed the capacity race, no cleanup in recovery failed the recovery test, and a `POST` that does not wait for a stop failed the delete-mid-boot test.
@@ -430,7 +434,151 @@ self.db.execute("PRAGMA synchronous=NORMAL")
 
 ---
 
-## 11. Status
+## 11. The real driver
+
+The service talks to a driver through two calls, so swapping the fake for firecracker did not change the service logic.
+
+```python
+await driver.boot(vm_id, vcpus, mem_mib)   # returns when the VM is up, raises if it cannot be
+await driver.stop(vm_id)                   # idempotent, removes everything the VM created
+```
+
+`firecracker_driver.py` does this for one VM:
+
+1. copy the base rootfs to `<workdir>/<id>.ext4` (every VM needs its own writable disk)
+2. start `firecracker --api-sock <workdir>/<id>.sock` in its own session, write `<id>.pid`
+3. send the 4 requests from section 3 over the unix socket (plus `/machine-config` for `vcpus` and `mem_mib`), raise on anything that is not 2xx
+4. wait until the guest console prints the ready marker
+
+`stop()` sends SIGTERM, then SIGKILL, and removes the socket, disk, pid file and log. If the service itself crashed, a new driver finds the old process from the pid file (or by searching `/proc`) and checks that its command line names that VM's socket before killing it, so a recycled pid is never killed.
+
+Picked at startup:
+
+```python
+if os.environ.get("MICROVM_DRIVER") == "firecracker":
+    driver = FirecrackerDriver.from_env()
+else:
+    driver = FakeDriver()
+```
+
+`boot()` returns how long each phase took. The service stores it as a note on the `running` entry of the VM's history, so `GET /vms/<id>` shows where the time went:
+
+```
+boot phases (ms): {'copy_disk': 113, 'spawn': 1, 'socket': 5, 'configure': 1, 'instance_start': 27, 'guest_ready': 919}
+```
+
+---
+
+## 12. Real driver config
+
+Read from the environment of the shell that starts uvicorn. They live in `env.sh` and get `source`d every time. Exports are lost in a new terminal, which caused most of the early failures.
+
+| env var                 | what                                                                                            |
+| ----------------------- | ----------------------------------------------------------------------------------------------- |
+| `MICROVM_DRIVER`        | `firecracker` (anything else is the fake driver)                                                |
+| `FIRECRACKER_BIN`       | full path of the binary                                                                         |
+| `MICROVM_KERNEL`        | the `vmlinux` file                                                                              |
+| `MICROVM_ROOTFS`        | the base disk, copied for every VM                                                              |
+| `MICROVM_WORKDIR`       | where the per-VM files go (default `/tmp/microvm`)                                              |
+| `MICROVM_BOOT_ARGS`     | kernel arguments                                                                                |
+| `MICROVM_READY_MARKER`  | text the guest prints when it is up (default `login:`)                                          |
+| `MICROVM_READY_TIMEOUT` | seconds to wait for the marker (default `10`)                                                   |
+| `MICROVM_WAIT_FOR`      | `console` (wait for the marker, default) or `started` (return once `InstanceStart` is accepted) |
+| `MICROVM_DISK`          | `copy` (default) or `cp`                                                                        |
+| `MICROVM_KEEP_LOGS`     | `1` keeps each VM's console in `<workdir>/<id>.log`                                             |
+
+> [!IMPORTANT]
+> keep `MICROVM_WORKDIR` on real disk. `/tmp` on this VM is a 2.2 GB RAM disk, and two 1 GB copies filled it (`Disk quota exceeded`). `BOOT_TIMEOUT` must also be above the ready timeout.
+
+---
+
+## 13. Testing the driver without KVM
+
+`fake_firecracker.py` stands in for the `firecracker` binary. It creates the socket, answers the same requests, rejects what the real one rejects, and prints a boot log ending in a login prompt. It can fail on purpose:
+
+| `FAKE_FC_MODE`        | simulates                                  |
+| --------------------- | ------------------------------------------ |
+| `ok`                  | a healthy boot                             |
+| `fail:/drives/rootfs` | a 400 on one request                       |
+| `exit_early`          | the process dies at startup                |
+| `no_socket`           | the socket never appears                   |
+| `no_ready`            | the guest never gets ready                 |
+| `slow_chars`          | the prompt arrives one character at a time |
+| `slow_api:400`        | every API call takes 400 ms                |
+
+The driver's real code runs against it (spawning, sockets, HTTP, disk copies, killing), only the hypervisor is fake. The tests check:
+
+- a failure at each of the 4 requests, a missing kernel or binary, an early exit, a missing socket and a silent guest all raise a clear error and leave no process and no file behind
+- a boot cancelled midway, then stopped, leaves nothing
+- a new driver can stop a VM started by a dead one, with or without its pid file, and never touches a recycled pid
+- through the service: POST, GET, DELETE, a failed boot (`502` with firecracker's message), the timeout, a delete mid-boot, shutdown, restart recovery. Zero processes and zero files after each
+
+The tests build their own launcher for the fake, so they do not depend on the executable bit (lost on copy, which once gave 24 failures with `Permission denied`).
+
+> [!NOTE]
+> checked by breaking the code on purpose: a `stop()` that does not kill the process failed 10 tests, and a console check that looks at one chunk instead of the recent output fails the `slow_chars` test.
+
+---
+
+## 14. First real boot, what went wrong
+
+Every failure shows up in the `POST` response (`error`) and in the VM's history:
+
+| error                                   | cause                                                                                                                       |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `cannot start : Permission denied`      | `FIRECRACKER_BIN` was empty (`which firecracker` found nothing, and exports are lost in a new shell)                        |
+| `copying the disk failed: No such file` | placeholder path left in `MICROVM_ROOTFS`                                                                                   |
+| (no error, wrong files)                 | kernel and rootfs swapped                                                                                                   |
+| `guest never printed 'login:'`          | bug in the driver: console text arrives in small pieces and each piece was searched alone. It now searches a rolling buffer |
+| same error, boot is healthy             | slower than `MICROVM_READY_TIMEOUT` (a full Ubuntu took 9 to 10 s)                                                          |
+| `Disk quota exceeded`                   | `/tmp` is a 2.2 GB RAM disk                                                                                                 |
+| same failure again after fixing it      | a failed key replays its failure, so a retry needs a new key                                                                |
+
+---
+
+## 15. Boot time
+
+Median of 10 boots, from the `boot phases` note, in milliseconds. Launch = spawn + socket + configure + start.
+
+| run                                 | copy_disk | launch | guest_ready | total  |
+| ----------------------------------- | --------- | ------ | ----------- | ------ |
+| Ubuntu image, default boot args     | 722       | 29     | 9,506       | 10,309 |
+| Ubuntu image + `quiet loglevel=0`   | 625       | 25     | 6,347       | 6,929  |
+| 64 MB minimal image, first 11 boots | 196       | 63     | 959         | 1,278  |
+| 64 MB minimal image, later 10 boots | 113       | 47     | 919         | 1,076  |
+
+- `quiet` removed about a third of the Ubuntu boot: the guest was printing to the serial console
+- the minimal image starts only `/init`, which mounts `/proc`, `/sys`, `/dev`, prints the ready marker and sleeps. The sleep loop matters: if init exits the kernel panics
+- a 64 MB disk copies in about 0.1 s against 0.6 to 3.8 s for 1 GB. The copy also gets faster as the file stays in the OS cache, so early runs are slower
+- the guest is about 85% of the 1.08 s, the disk copy about 10%, firecracker and the service about 4%
+
+```sh
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+exec </dev/console >/dev/console 2>&1
+echo "microvm-ready"
+while true; do sleep 1000; done
+```
+
+Built without root, from a folder holding a static `busybox` and that `/init`:
+
+```bash
+truncate -s 64M ~/minimal.ext4
+mkfs.ext4 -F -q -d ~/rootfs-min -E root_owner=0:0 ~/minimal.ext4
+```
+
+with `init=/init` in `MICROVM_BOOT_ARGS` and `MICROVM_READY_MARKER=microvm-ready`.
+
+> [!NOTE]
+> "running" here means the guest's init printed the ready marker, measured from the start of boot to that line. It does not include the HTTP request itself. All of this is on a UTM VM (nested virtualization on an M3 Pro), real hardware will differ. An earlier guess that the kernel alone took 1.7 s was wrong: those timestamps came from boots with a verbose console.
+
+Still to try, one at a time, keeping only what moves the median by more than the ~100 ms of noise: a 16 MB image without the journal (`mkfs.ext4 -O ^has_journal`), `mitigations=off` and `random.trust_cpu=on` in the boot arguments, 128 MiB instead of 256, and preparing disk copies ahead of time so a `POST` only takes a ready one.
+
+---
+
+## 16. Status
 
 - [x] Step 3: boot one VM by hand
 - [x] Step 4: states and API design
@@ -438,7 +586,7 @@ self.db.execute("PRAGMA synchronous=NORMAL")
 - [x] Step 6: SQLite, idempotency, pagination, pytest suite, 1M test
 - [x] Step 7: boot timeout, cleanup, leak tests
 - [x] Step 8: `DELETE`, graceful shutdown, restart recovery, capacity cap
-- [ ] Step 9: real firecracker driver (same 4 requests, from Python)
-- [ ] Step 10: measure and reach the 500 ms (per-VM disk copy is the first suspect)
+- [x] Step 9: real firecracker driver (tested without KVM, booted for real on the UTM VM)
+- [ ] Step 10: reach the 500 ms. Measured down from 13.7 s to about 1.1 s, about 0.6 s still to remove (section 15)
 - [ ] README and design doc
 - [ ] Scale version: 100 real VMs, dashboard
