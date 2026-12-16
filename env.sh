@@ -6,4 +6,5 @@ export MICROVM_WORKDIR=/home/harshith/microvm-work
 export MICROVM_READY_TIMEOUT=30
 export BOOT_TIMEOUT=40
 export MICROVM_KEEP_LOGS=1
-export MICROVM_BOOT_ARGS="console=ttyS0 reboot=k panic=1 quiet loglevel=0"
+export BASE_ARGS="console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init"
+export MICROVM_BOOT_ARGS="$BASE_ARGS"
