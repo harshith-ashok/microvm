@@ -106,11 +106,11 @@ async def test_no_leaks_under_mixed_success_failure_and_hangs(env, monkeypatch):
     original_boot = env.driver.boot
 
     # ~15% of boots hang past the timeout
-    async def sometimes_hang(vm_id):
+    async def sometimes_hang(*args):
         if random.random() < 0.15:
             env.driver.hang_boots = True
         try:
-            await original_boot(vm_id)
+            await original_boot(*args)
         finally:
             env.driver.hang_boots = False
 

@@ -40,7 +40,7 @@ class FakeDriver:
         # exist from the moment boot starts, so a failed boot must remove them.
         self.resources: set[str] = set()
 
-    async def boot(self, vm_id: str) -> None:
+    async def boot(self, vm_id: str, vcpus: int = 1, mem_mib: int = 128) -> dict | None:
         self.boot_calls += 1
         self.resources.add(vm_id)
         if self.hang_boots:
@@ -63,7 +63,11 @@ LIVE = {State.PENDING, State.STARTING, State.RUNNING}
 ACTIVE = LIVE | {State.STOPPING}
 
 store = Store(os.environ.get("MICROVM_DB", "microvm.db"))
-driver = FakeDriver()
+if os.environ.get("MICROVM_DRIVER") == "firecracker":
+    from firecracker_driver import FirecrackerDriver
+    driver = FirecrackerDriver.from_env()
+else:
+    driver = FakeDriver()
 BOOT_TIMEOUT = float(os.environ.get("BOOT_TIMEOUT", "5"))   # seconds
 # VMs allowed to exist at once
 MAX_LIVE = int(os.environ.get("MAX_LIVE", "100"))
@@ -111,7 +115,8 @@ async def boot_vm(vm_id: str) -> None:
         return                                           # deleted before it began
     started = time.perf_counter()
     try:
-        await asyncio.wait_for(driver.boot(vm_id), BOOT_TIMEOUT)
+        spec = store.get(vm_id)
+        phases = await asyncio.wait_for(driver.boot(vm_id, spec["vcpus"], spec["mem_mib"]), BOOT_TIMEOUT)
     except Exception as exc:
         if isinstance(exc, asyncio.TimeoutError):
             reason = f"boot timed out after {BOOT_TIMEOUT}s"
@@ -126,7 +131,10 @@ async def boot_vm(vm_id: str) -> None:
         return
     boot_ms = round((time.perf_counter() - started) * 1000, 1)
     # False here means a delete got in first. stop_vm owns the cleanup in that case.
-    store.transition(vm_id, {State.STARTING}, State.RUNNING, boot_ms=boot_ms)
+    # the real driver reports where the time went
+    note = f"boot phases (ms): {phases}" if phases else None
+    store.transition(vm_id, {State.STARTING},
+                     State.RUNNING, boot_ms=boot_ms, note=note)
 
 
 async def stop_vm(vm_id: str) -> None:
