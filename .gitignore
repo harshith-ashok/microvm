@@ -8,3 +8,7 @@ squashfs-root/
 firecracker
 release-*/
 *.socket
+*.db-wal
+*.db-shm
+.DS_Store
+.gitignore
