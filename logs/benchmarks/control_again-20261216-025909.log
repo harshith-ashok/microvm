@@ -1,0 +1,31 @@
+experiment : control_again
+label      : control again: 64 MB image, base args
+hypothesis : none. Repeats the control at the end of the session, to show whether the machine drifted.
+started    : 2026-12-16T02:59:09
+boot args  : console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init
+rootfs     : /home/harshith/minimal.ext4 (64 MB)
+vcpus/mem  : 1 / 256 MiB
+boots      : 2 warm-up + 10 measured
+
+boot  1 [warm-up] total  1005.0 ms   {'copy_disk': 9.2, 'spawn': 0.78, 'socket': 5.63, 'configure': 0.69, 'instance_start': 6.41, 'guest_ready': 982.29}
+boot  2 [warm-up] total  1030.4 ms   {'copy_disk': 30.45, 'spawn': 1.28, 'socket': 5.59, 'configure': 1.55, 'instance_start': 12.41, 'guest_ready': 979.07}
+boot  3 [measured] total  1116.9 ms   {'copy_disk': 27.92, 'spawn': 1.4, 'socket': 5.47, 'configure': 1.25, 'instance_start': 10.71, 'guest_ready': 1070.19}
+boot  4 [measured] total  1096.0 ms   {'copy_disk': 27.48, 'spawn': 1.15, 'socket': 5.39, 'configure': 1.39, 'instance_start': 12.67, 'guest_ready': 1047.97}
+boot  5 [measured] total  1048.8 ms   {'copy_disk': 29.23, 'spawn': 1.65, 'socket': 5.2, 'configure': 1.26, 'instance_start': 10.38, 'guest_ready': 1001.08}
+boot  6 [measured] total  1080.9 ms   {'copy_disk': 29.38, 'spawn': 1.2, 'socket': 6.39, 'configure': 0.81, 'instance_start': 8.16, 'guest_ready': 1034.96}
+boot  7 [measured] total  1097.6 ms   {'copy_disk': 9.58, 'spawn': 0.65, 'socket': 6.08, 'configure': 0.61, 'instance_start': 6.84, 'guest_ready': 1073.8}
+boot  8 [measured] total  1049.5 ms   {'copy_disk': 9.36, 'spawn': 0.65, 'socket': 6.11, 'configure': 0.67, 'instance_start': 6.52, 'guest_ready': 1026.18}
+boot  9 [measured] total  1031.7 ms   {'copy_disk': 28.1, 'spawn': 1.46, 'socket': 5.5, 'configure': 1.61, 'instance_start': 12.87, 'guest_ready': 982.11}
+boot 10 [measured] total  1007.3 ms   {'copy_disk': 22.22, 'spawn': 1.23, 'socket': 5.56, 'configure': 1.88, 'instance_start': 12.91, 'guest_ready': 963.55}
+boot 11 [measured] total  1008.3 ms   {'copy_disk': 28.99, 'spawn': 1.53, 'socket': 5.9, 'configure': 1.47, 'instance_start': 13.44, 'guest_ready': 956.96}
+boot 12 [measured] total  1011.0 ms   {'copy_disk': 27.81, 'spawn': 1.58, 'socket': 5.56, 'configure': 1.54, 'instance_start': 13.53, 'guest_ready': 960.98}
+
+boots ok        : 10/10
+copy_disk   med : 27.9 ms   (min 9, max 29)
+launch      med : 19.7 ms   (min 14, max 22)
+guest_ready med : 1013.6 ms   (min 957, max 1074)
+total       med : 1049.1 ms   (min 1007, max 1117)
+left behind     : nothing
+
+log     : /home/harshith/microvm/logs/benchmarks/control_again-20261216-025909.log
+summary : /home/harshith/microvm/logs/benchmarks/summary.md

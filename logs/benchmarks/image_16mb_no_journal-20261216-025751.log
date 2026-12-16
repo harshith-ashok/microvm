@@ -1,0 +1,31 @@
+experiment : image_16mb_no_journal
+label      : 16 MB image, no journal
+hypothesis : Same copy gain as 01a, plus a faster mount, because there is no journal to initialise.
+started    : 2026-12-16T02:57:51
+boot args  : console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init
+rootfs     : /home/harshith/microvm/benchmarks/images/min16-nojournal.ext4 (16 MB)
+vcpus/mem  : 1 / 256 MiB
+boots      : 2 warm-up + 10 measured
+
+boot  1 [warm-up] total  1080.9 ms   {'copy_disk': 7.0, 'spawn': 0.68, 'socket': 5.76, 'configure': 0.68, 'instance_start': 6.82, 'guest_ready': 1059.91}
+boot  2 [warm-up] total  1065.7 ms   {'copy_disk': 5.18, 'spawn': 1.34, 'socket': 6.28, 'configure': 1.85, 'instance_start': 11.64, 'guest_ready': 1039.38}
+boot  3 [measured] total  1215.4 ms   {'copy_disk': 2.48, 'spawn': 0.57, 'socket': 6.27, 'configure': 0.88, 'instance_start': 7.1, 'guest_ready': 1198.12}
+boot  4 [measured] total  1150.0 ms   {'copy_disk': 6.64, 'spawn': 0.83, 'socket': 5.07, 'configure': 0.77, 'instance_start': 7.62, 'guest_ready': 1129.08}
+boot  5 [measured] total  1081.8 ms   {'copy_disk': 2.82, 'spawn': 0.71, 'socket': 4.97, 'configure': 0.76, 'instance_start': 7.06, 'guest_ready': 1065.53}
+boot  6 [measured] total  1040.7 ms   {'copy_disk': 9.0, 'spawn': 3.42, 'socket': 4.35, 'configure': 1.62, 'instance_start': 12.83, 'guest_ready': 1009.49}
+boot  7 [measured] total   976.9 ms   {'copy_disk': 2.69, 'spawn': 0.65, 'socket': 4.07, 'configure': 0.68, 'instance_start': 6.93, 'guest_ready': 961.84}
+boot  8 [measured] total  1051.9 ms   {'copy_disk': 2.48, 'spawn': 0.61, 'socket': 6.16, 'configure': 0.67, 'instance_start': 7.78, 'guest_ready': 1034.23}
+boot  9 [measured] total  1063.0 ms   {'copy_disk': 2.47, 'spawn': 0.55, 'socket': 6.03, 'configure': 0.71, 'instance_start': 7.14, 'guest_ready': 1046.12}
+boot 10 [measured] total  1049.2 ms   {'copy_disk': 2.6, 'spawn': 2.03, 'socket': 4.87, 'configure': 0.73, 'instance_start': 6.94, 'guest_ready': 1031.99}
+boot 11 [measured] total  1082.4 ms   {'copy_disk': 2.53, 'spawn': 0.61, 'socket': 6.01, 'configure': 0.75, 'instance_start': 6.69, 'guest_ready': 1065.82}
+boot 12 [measured] total  1058.5 ms   {'copy_disk': 2.58, 'spawn': 0.54, 'socket': 5.57, 'configure': 0.65, 'instance_start': 6.79, 'guest_ready': 1042.32}
+
+boots ok        : 10/10
+copy_disk   med : 2.6 ms   (min 2, max 9)
+launch      med : 14.4 ms   (min 12, max 22)
+guest_ready med : 1044.2 ms   (min 962, max 1198)
+total       med : 1060.7 ms   (min 977, max 1215)
+left behind     : nothing
+
+log     : /home/harshith/microvm/logs/benchmarks/image_16mb_no_journal-20261216-025751.log
+summary : /home/harshith/microvm/logs/benchmarks/summary.md
