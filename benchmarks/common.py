@@ -23,15 +23,12 @@ from typing import Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 LOGS = ROOT / "logs" / "benchmarks"
-# *.ext4 is already in .gitignore
-IMAGES = ROOT / "benchmarks" / "images"
+IMAGES = ROOT / "benchmarks" / "images"          # *.ext4 is already in .gitignore
 
 # The baseline every experiment is compared against.
 BASE_ARGS = "console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init"
-BASE_ROOTFS = Path(os.environ.get(
-    "BENCH_ROOTFS", Path.home() / "minimal.ext4"))
-MIN_ROOTFS_DIR = Path(os.environ.get(
-    "MIN_ROOTFS_DIR", Path.home() / "rootfs-min"))
+BASE_ROOTFS = Path(os.environ.get("BENCH_ROOTFS", Path.home() / "minimal.ext4"))
+MIN_ROOTFS_DIR = Path(os.environ.get("MIN_ROOTFS_DIR", Path.home() / "rootfs-min"))
 READY_MARKER = "microvm-ready"
 PORT = int(os.environ.get("BENCH_PORT", "8100"))
 
@@ -40,23 +37,21 @@ PORT = int(os.environ.get("BENCH_PORT", "8100"))
 class Experiment:
     name: str                                   # file-safe id, e.g. "02_mitigations_off"
     label: str                                  # short text for the summary table
-    hypothesis: str
+    hypothesis: str                             # what you expect and why (written BEFORE running)
     extra_boot_args: str = ""                   # appended to BASE_ARGS
     mem_mib: int = 256
     vcpus: int = 1
     rootfs: Path | None = None                  # None = the baseline 64 MB image
-    # builds an image and returns its path
-    prepare: Callable[[], Path] | None = None
+    prepare: Callable[[], Path] | None = None   # builds an image and returns its path
     env: dict[str, str] = field(default_factory=dict)
 
 
-#  helpers
+# ---- helpers ---------------------------------------------------------------------------
 
 def build_image(path: Path, size_mb: int, journal: bool) -> Path:
     """Build an ext4 image from MIN_ROOTFS_DIR without root (mkfs.ext4 -d)."""
     if not MIN_ROOTFS_DIR.is_dir():
-        sys.exit(
-            f"{MIN_ROOTFS_DIR} not found: it is the folder holding busybox and /init (see the README, section 15)")
+        sys.exit(f"{MIN_ROOTFS_DIR} not found: it is the folder holding busybox and /init (see the README, section 15)")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
     with open(path, "wb") as f:
@@ -96,11 +91,9 @@ def med(values: list[float]) -> float:
 
 
 def require_env() -> dict[str, str]:
-    missing = [k for k in ("FIRECRACKER_BIN", "MICROVM_KERNEL")
-               if not os.environ.get(k)]
+    missing = [k for k in ("FIRECRACKER_BIN", "MICROVM_KERNEL") if not os.environ.get(k)]
     if missing:
-        sys.exit(
-            f"not set in this shell: {', '.join(missing)}. Run `source env.sh` first.")
+        sys.exit(f"not set in this shell: {', '.join(missing)}. Run `source env.sh` first.")
     for k in ("FIRECRACKER_BIN", "MICROVM_KERNEL"):
         if not Path(os.environ[k]).exists():
             sys.exit(f"{k}={os.environ[k]} does not exist")
@@ -108,8 +101,7 @@ def require_env() -> dict[str, str]:
 
 
 def service_command() -> list[str]:
-    # only used to test this harness itself
-    override = os.environ.get("BENCH_SERVICE_CMD")
+    override = os.environ.get("BENCH_SERVICE_CMD")          # only used to test this harness itself
     if override:
         return json.loads(override)
     return [sys.executable, "-m", "uvicorn", "main:app", "--port", str(PORT), "--log-level", "warning"]
@@ -128,8 +120,7 @@ class Service:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                sys.exit(
-                    f"the service exited early (code {self.proc.returncode}); see {self.log.name}")
+                sys.exit(f"the service exited early (code {self.proc.returncode}); see {self.log.name}")
             try:
                 if call("GET", f"{self.url}/stats")[0] == 200:
                     return
@@ -137,13 +128,11 @@ class Service:
                 pass
             time.sleep(0.2)
         self.stop()
-        sys.exit(
-            f"the service did not answer within {seconds}s; see {self.log.name}")
+        sys.exit(f"the service did not answer within {seconds}s; see {self.log.name}")
 
     def stop(self) -> None:
         if self.proc.poll() is None:
-            # graceful: the service stops its VMs
-            self.proc.send_signal(signal.SIGTERM)
+            self.proc.send_signal(signal.SIGTERM)          # graceful: the service stops its VMs
             try:
                 self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
@@ -152,16 +141,13 @@ class Service:
         self.log.close()
 
 
-#  the run
+# ---- the run ---------------------------------------------------------------------------
 
 def run(exp: Experiment) -> int:
     ap = argparse.ArgumentParser(description=f"{exp.label}: {exp.hypothesis}")
-    ap.add_argument("--n", type=int, default=10,
-                    help="measured boots (default 10)")
-    ap.add_argument("--warmup", type=int, default=2,
-                    help="boots thrown away first (default 2)")
-    ap.add_argument("--note", default="",
-                    help="free text added to the log and the table")
+    ap.add_argument("--n", type=int, default=10, help="measured boots (default 10)")
+    ap.add_argument("--warmup", type=int, default=2, help="boots thrown away first (default 2)")
+    ap.add_argument("--note", default="", help="free text added to the log and the table")
     args = ap.parse_args()
 
     shell = require_env()
@@ -171,8 +157,7 @@ def run(exp: Experiment) -> int:
 
     rootfs = exp.prepare() if exp.prepare else (exp.rootfs or BASE_ROOTFS)
     if not Path(rootfs).exists():
-        sys.exit(
-            f"rootfs {rootfs} does not exist (set BENCH_ROOTFS or build it first)")
+        sys.exit(f"rootfs {rootfs} does not exist (set BENCH_ROOTFS or build it first)")
 
     boot_args = (BASE_ARGS + " " + exp.extra_boot_args).strip()
     workdir = os.environ.get("MICROVM_WORKDIR", "/tmp/microvm")
@@ -188,8 +173,7 @@ def run(exp: Experiment) -> int:
         "BOOT_TIMEOUT": "40",
         "MICROVM_WORKDIR": workdir,
         "MICROVM_KEEP_LOGS": "0",
-        # a fresh database, so nothing old is counted
-        "MICROVM_DB": str(tmp / "bench.db"),
+        "MICROVM_DB": str(tmp / "bench.db"),       # a fresh database, so nothing old is counted
         "MAX_LIVE": "100",
         **exp.env,
     })
@@ -215,6 +199,7 @@ def run(exp: Experiment) -> int:
         say(f"note       : {args.note}")
     say()
 
+    before = set(p.name for p in Path(workdir).iterdir()) if Path(workdir).is_dir() else set()
     service = Service(env, LOGS / f"{exp.name}-{stamp}.service.log")
     rows: list[dict] = []
     failures: list[str] = []
@@ -242,8 +227,7 @@ def run(exp: Experiment) -> int:
     finally:
         service.stop()
 
-    leaked = sorted(p.name for p in Path(workdir).iterdir()
-                    ) if Path(workdir).is_dir() else []
+    leaked = sorted(set(p.name for p in Path(workdir).iterdir()) - before) if Path(workdir).is_dir() else []
     shutil.rmtree(tmp, ignore_errors=True)
 
     say()
@@ -253,8 +237,7 @@ def run(exp: Experiment) -> int:
         return 1
 
     copy = [r.get("copy_disk", 0) for r in rows]
-    launch = [sum(r.get(k, 0) for k in ("spawn", "socket",
-                  "configure", "instance_start")) for r in rows]
+    launch = [sum(r.get(k, 0) for k in ("spawn", "socket", "configure", "instance_start")) for r in rows]
     guest = [r["guest_ready"] for r in rows]
     total = [sum(r.values()) for r in rows]
     say(f"boots ok        : {len(rows)}/{args.n}")
