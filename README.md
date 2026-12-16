@@ -574,11 +574,37 @@ with `init=/init` in `MICROVM_BOOT_ARGS` and `MICROVM_READY_MARKER=microvm-ready
 > [!NOTE]
 > "running" here means the guest's init printed the ready marker, measured from the start of boot to that line. It does not include the HTTP request itself. All of this is on a UTM VM (nested virtualization on an M3 Pro), real hardware will differ. An earlier guess that the kernel alone took 1.7 s was wrong: those timestamps came from boots with a verbose console.
 
-Still to try, one at a time, keeping only what moves the median by more than the ~100 ms of noise: a 16 MB image without the journal (`mkfs.ext4 -O ^has_journal`), `mitigations=off` and `random.trust_cpu=on` in the boot arguments, 128 MiB instead of 256, and preparing disk copies ahead of time so a `POST` only takes a ready one.
+### Experiments
+
+Each idea has its own file in `benchmarks/` and writes a log to `logs/benchmarks/`, with a row added to `summary.md`. `run_all.py` runs them all in order. Each run is 2 warm-up boots and 10 measured ones. Total boot time, median in milliseconds, from two full passes:
+
+| experiment                         | pass 1 | pass 2 |
+| ---------------------------------- | ------ | ------ |
+| `control` (64 MB image, base args) | 953    | 1,120  |
+| `image_16mb_journal`               | 1,007  | 1,015  |
+| `image_16mb_no_journal`            | 1,078  | 1,061  |
+| `mitigations_off`                  | 979    | 1,032  |
+| `trust_cpu`                        | 986    | 1,046  |
+| `mitigations_and_trust_cpu`        | 1,009  | 1,034  |
+| `mem_128`                          | 1,127  | 1,000  |
+| `control_again`                    | 1,076  | 1,049  |
+
+- **noise first:** the identical control ran four times and gave 953, 1,076, 1,120 and 1,049. That 167 ms spread is wider than the spread of every experiment (1,000 to 1,127), so none of them can be called a gain or a loss
+- **`mem_128` is the proof:** it was the slowest in pass 1 (1,127) and the fastest in pass 2 (1,000), with the same settings
+- **16 MB image, with or without the journal:** `copy_disk` is lower (2.6 to 11 ms against 10 to 28 ms) but the copy moves with the OS cache, not the file size: the 64 MB control copied in 9.7 ms once. `guest_ready` did not change
+- **`random.trust_cpu=on`, `mitigations=off`, both together:** the same as the control. Nothing in a guest that only runs `/init` waits on randomness, and few kernel entries are left for mitigations to slow down
+- **what did stand out:** `guest_ready` is 93 to 97% of every total. The copy is about 3 to 30 ms and firecracker plus the service about 20 ms. Only the guest side can still move the number
+- **bookkeeping bug, fixed:** pass 1 marked every row `LEAKED` with the same 43 `.log` files. Those were old files already in the work folder. The check now compares the folder before and after, and pass 2 reports nothing left behind
+
+None of the four ideas is kept as a gain. They stay in `benchmarks/` as recorded negative results.
+
+Still to try: preparing disk copies ahead of time (needs a driver change, and the copy is already small), a guest with no ext4 root at all (an initramfs, so there is no block device to probe and mount), and a smaller kernel. First measure how much of `guest_ready` is the kernel and how much is `/init`, since that decides which of the last two is worth it. The UTM VM runs nested, which slows every boot step, so the 0.5 s target may only be reachable on real hardware.
 
 ---
 
 ## 16. Status
+
+Done:
 
 - [x] Step 3: boot one VM by hand
 - [x] Step 4: states and API design
@@ -587,6 +613,26 @@ Still to try, one at a time, keeping only what moves the median by more than the
 - [x] Step 7: boot timeout, cleanup, leak tests
 - [x] Step 8: `DELETE`, graceful shutdown, restart recovery, capacity cap
 - [x] Step 9: real firecracker driver (tested without KVM, booted for real on the UTM VM)
-- [ ] Step 10: reach the 500 ms. Measured down from 13.7 s to about 1.1 s, about 0.6 s still to remove (section 15)
-- [ ] README and design doc
-- [ ] Scale version: 100 real VMs, dashboard
+- [x] Boot time experiments: four cheap ideas gave nothing beyond noise (section 15)
+
+Goals, in the order I will do them. Each one ends with a number I can report.
+
+Build version, measured and hardened:
+
+- [ ] 1. Fix the O(n) capacity count. Throughput fell from about 3,700/s to 2,200/s between 5k and 20k running VMs. Replace the per-create count with a maintained counter, re-run the benchmark, keep the before and after chart
+- [ ] 2. Remove the single-process limit. `BOOTS` and `STOPS` live in memory, so a duplicate on another worker does not wait for the first. Move them to shared state (Postgres advisory locks or Redis), run 2 to 4 workers, test that duplicates still give one boot
+- [ ] 3. Add a reconciler loop. It compares the database with the host (processes, disks, sockets), retries cleanup, reports leaks. This also closes the TODO where `DELETE` on a VM that failed with "cleanup also failed" stays stuck
+- [ ] 4. Reach the 500 ms. Down from 13.7 s to about 1.0 s so far. Remaining ideas: first measure kernel against `/init` inside `guest_ready`, then an initramfs, a smaller kernel, then Firecracker snapshot and restore. Report p50 and p99 per phase
+
+Later:
+
+- [ ] 5. Warm pool of pre-booted VMs, latency with and without it
+- [ ] 6. 100 real VMs with per-VM CPU and memory accounting and the jailer. Report memory per VM and where the host saturates
+- [ ] 7. Several hosts: a scheduler, heartbeats, and rescheduling VMs from a dead host
+- [ ] 8. Chaos tests on the real binary: kill firecracker mid-boot, kill the service, fill the disk, assert nothing leaks
+- [ ] 9. README and design doc: architecture diagram, why SQLite and compare-and-set, known limits, a one-command benchmark (`benchmarks/run_all.py` is the start)
+- [ ] 10. `/metrics` and a small dashboard: boot time per phase, live VMs, failure rate
+- [ ] Bonus: use a microVM per submission in the Gradient code judge, in place of Docker
+
+> [!NOTE]
+> The scale version from the challenge (100 microVMs, zero double charges, a dashboard of what broke) is goals 6, 8 and 10 together, with charge records behind a UNIQUE constraint still to add.
