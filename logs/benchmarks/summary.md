@@ -16,3 +16,4 @@
 | mitigations=off + random.trust_cpu=on | 10/10 | 24.9 | 20.8 | 996.9 | 925-1046 | 1033.7 |  | mitigations_and_trust_cpu-20261216-025838.log |
 | mem 128 MiB | 10/10 | 25.8 | 19.9 | 955.4 | 905-986 | 999.8 |  | mem_128-20261216-025854.log |
 | control again: 64 MB image, base args | 10/10 | 27.9 | 19.7 | 1013.6 | 957-1074 | 1049.1 |  | control_again-20261216-025909.log |
+| kernel vs init: uptime stamps from /init | 10/10 | - | - | 843.7 | 799-876 | 886.7 | kernel 605.0, init 30.0, outside 207.8 | kernel_vs_init-20261217-090729.log |
