@@ -42,7 +42,7 @@ stateDiagram-v2
     running --> failed
 ```
 
-`stopping` and `stopped` come from `DELETE` and shutdown. `stopping -> failed` is a stop that failed. `pending -> failed` and `running -> failed` only happen in restart recovery. `failed` and `stopped` are final.
+`stopping` and `stopped` come from `DELETE` and shutdown. `stopping -> failed` is a stop that failed. `pending -> failed` happens in restart recovery. `running -> failed` happens in restart recovery and when the reconciler finds that the process died. `failed` and `stopped` are final.
 
 Every VM carries a history of its states with timestamps. The `running` entry also carries the boot phases, so `GET /vms/<id>` shows where the time went:
 
@@ -54,7 +54,7 @@ boot phases (ms): {'copy_disk': 10, 'spawn': 1, 'socket': 5, 'configure': 1, 'in
 
 ```
 main.py  store.py  firecracker_driver.py  fake_firecracker.py  env.sh
-guest/        agent.py  init  build.sh      the agent, the guest's /init, and the image builder
+guest/        agent.py  init.sh  build.sh   the agent, the guest's /init, and the image builder
 tests/        conftest.py  test_service.py  test_failures.py  test_lifecycle.py
               test_firecracker.py  test_exec.py  test_million.py
 benchmarks/   common.py  run_all.py  one file per experiment
@@ -142,6 +142,17 @@ On exit every VM that still holds something on the host is stopped, including on
 
 Dead VMs stop counting against capacity.
 
+### 3.4.1 Reconciler
+
+The database says what should exist. The host says what does exist. A background task compares them every `RECONCILE_INTERVAL` seconds and fixes the difference:
+
+| found | action |
+| --- | --- |
+| a `running` VM whose process is gone | `running -> failed`, `microVM process died`, files removed |
+| a process or file with no `pending`, `starting`, `running` or `stopping` VM behind it | killed or removed (this also retries a cleanup that failed) |
+
+The state change is a compare-and-set, so a `DELETE` at the same moment wins or loses cleanly. The pass reads the database before the host for the first check, and the host before the database for the second, so a VM that is being created is never taken for a stray. The work folder belongs to the driver: it removes `<id>.sock`, `.ext4`, `.pid` and `.vsock*` files that no active VM owns. It does not remove log files.
+
 ### 3.5 Storage
 
 SQLite in WAL mode with `synchronous=NORMAL`: no wait for the disk on every commit. A power cut can lose the last few transactions but cannot corrupt the file. `GET /vms` uses keyset pagination on `rowid`, so pages have no gaps or repeats even while rows are inserted.
@@ -191,6 +202,7 @@ Read from the environment of the shell that starts uvicorn. They live in `env.sh
 | `MICROVM_VSOCK` | `0` | `1` adds a vsock device to every VM. Needed for `exec`, with an image built by `guest/build.sh` |
 | `BOOT_TIMEOUT` | `5` | service-side limit in seconds. Must be above the ready timeout |
 | `MAX_LIVE` | `100` | VMs allowed at once |
+| `RECONCILE_INTERVAL` | `5` | seconds between reconciler passes. `0` turns it off |
 | `MICROVM_DB` | `microvm.db` | sqlite file |
 | `FAKE_LATENCY`, `FAKE_FAIL_RATE` | `0.05`, `0` | fake driver boot time and failure fraction |
 
@@ -263,13 +275,13 @@ truncate -s 64M ~/minimal.ext4
 mkfs.ext4 -F -q -d ~/rootfs-min -E root_owner=0:0 ~/minimal.ext4
 ```
 
-**Agent image.** `guest/build.sh` builds the image from a recipe: it downloads a pinned Alpine Linux root filesystem (version in `ALPINE`, checksum verified), installs `python3` into it with `apk` inside a chroot, adds `guest/agent.py` and `guest/init`, and writes an ext4 file. It needs root for the chroot and network for the downloads:
+**Agent image.** `guest/build.sh` builds the image from a recipe: it downloads a pinned Alpine Linux root filesystem (version in `ALPINE`, checksum verified), installs `python3` into it with `apk` inside a chroot, adds `guest/agent.py` and `guest/init.sh`, and writes an ext4 file. It needs root for the chroot and network for the downloads:
 
 ```bash
 sudo guest/build.sh ~/agent.ext4        # about 128 MB image, SIZE_MB changes it
 ```
 
-`guest/init` mounts the pseudo filesystems and starts the agent. The kernel must have vsock built in (`CONFIG_VIRTIO_VSOCKETS=y`): `strings vmlinux-6.1.188 | grep -i vsock` shows `af_vsock` and `virtio_transport` if it does. Then:
+`guest/init.sh` mounts the pseudo filesystems and starts the agent. The kernel must have vsock built in (`CONFIG_VIRTIO_VSOCKETS=y`): `strings vmlinux-6.1.188 | grep -i vsock` shows `af_vsock` and `virtio_transport` if it does. Then:
 
 ```bash
 export MICROVM_ROOTFS=~/agent.ext4 MICROVM_VSOCK=1 MICROVM_READY_MARKER=microvm-ready
@@ -306,6 +318,7 @@ uv run pytest -m slow -s                     # one million VM lifecycles
 | `test_lifecycle.py` | delete (idempotent, concurrent, mid-boot, racing the end of a boot), capacity under a race, shutdown, recovery |
 | `test_firecracker.py` | the real driver against the fake binary: a failure at each request, missing kernel or binary, early exit, missing socket, silent guest, cancelled boot, orphans with and without a pid file, recycled pid, console text arriving one character at a time, then POST, GET and DELETE through the service with a real process behind it |
 | `test_exec.py` | the endpoint's rules (404, 409, 422, 502) against the fake driver, then **real microVMs** (skipped without `/dev/kvm` and the agent image settings): output and exit codes, that it is the guest and not the host, a timeout killing the whole process group, the 1 MiB cap, parallel commands, two VMs not sharing a disk, files removed on stop, and a full POST, exec, DELETE through the service |
+| `test_chaos.py` | faults from outside, against real VMs (run with `RUN_CHAOS=1` and the 128 MB agent image): the service killed with `kill -9` mid-boot and restarted, Firecracker killed during boot, a full disk during the copy, Firecracker killed while running, a healthy VM left alone, a stray process killed. Each test checks the host for leaks afterwards |
 | `test_million.py` | one million create-and-delete cycles |
 
 `fake_firecracker.py` creates the socket, answers the same requests, rejects what the real one rejects and prints a boot log ending in a login prompt. Its mode is set with `FAKE_FC_MODE`: `ok`, `fail:<path>`, `exit_early`, `no_socket`, `no_ready`, `slow_chars`, `slow_api:<ms>`. The driver's own code (spawning, sockets, HTTP, disk copies, killing) runs for real, only the hypervisor is fake. The tests build their own launcher script for it, so they do not depend on the executable bit.
@@ -401,7 +414,9 @@ Purge everything: stop the service, kill leftover `firecracker` processes, delet
 - orphaned processes inside a guest are never reaped: fine for short-lived VMs
 - one service process: `BOOTS` and `STOPS` are in memory. The database still prevents a double create, but a duplicate arriving mid-boot on another worker would not wait for the first
 - the capacity check is a `COUNT(*)`, so it slows as the number of occupying VMs grows
-- `DELETE` on a `failed` VM does not retry its cleanup, so a VM that failed with `cleanup also failed` stays that way
+- `DELETE` on a `failed` VM does not retry its cleanup. The reconciler retries it at the next pass
+- every worker would run the reconciler. This is safe (compare-and-set) but wasteful. A leader lease fixes it
+- a reconciler pass scans `/proc` once, so it grows with the number of processes on the host
 - `MAX_LIVE` is a count. It does not check the host's memory or CPU
 - boot is about 1 s on the nested setup, of which the kernel is about 600 ms
 - real VMs have been run one at a time, not 100 at once

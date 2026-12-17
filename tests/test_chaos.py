@@ -111,11 +111,12 @@ def wait_until(check, seconds: float, what: str):
 class Service:
     # The real service in its own process, with its own database and work folder.
 
-    def __init__(self, tmp_path: Path, file_size_limit: int | None = None) -> None:
+    def __init__(self, tmp_path: Path, file_size_limit: int | None = None, max_live: int = 100) -> None:
         self.work = tmp_path / "work"
         self.db = tmp_path / "chaos.db"
         self.log = tmp_path / "service.log"
         self.file_size_limit = file_size_limit
+        self.max_live = max_live
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
@@ -124,9 +125,10 @@ class Service:
     def start(self) -> None:
         # Set every driver setting here. Do not depend on what the shell has.
         # MICROVM_KEEP_LOGS=0 makes the driver remove the console log of each VM.
+        # MICROVM_VSOCK=1 adds the device that exec needs.
         env = dict(os.environ, MICROVM_DRIVER="firecracker", MICROVM_DB=str(self.db),
-                   MICROVM_WORKDIR=str(self.work), MICROVM_READY_TIMEOUT="30", BOOT_TIMEOUT="40", MAX_LIVE="100",
-                   MICROVM_KEEP_LOGS="0",
+                   MICROVM_WORKDIR=str(self.work), MICROVM_READY_TIMEOUT="30", BOOT_TIMEOUT="40", MAX_LIVE=str(self.max_live),
+                   MICROVM_KEEP_LOGS="0", MICROVM_VSOCK="1", RECONCILE_INTERVAL="1",
                    MICROVM_BOOT_ARGS=os.environ.get("MICROVM_BOOT_ARGS", "console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init"),
                    MICROVM_READY_MARKER=os.environ.get("MICROVM_READY_MARKER", "microvm-ready"))
 
@@ -278,14 +280,34 @@ def test_disk_full_during_copy(tmp_path):
         svc.stop()
 
 
-# The test counts as an expected failure only when it fails at the wait. A failure on an earlier line is a real error.
-@pytest.mark.xfail(strict=True, raises=pytest.fail.Exception,
-                   reason="No reconciler yet. The service does not see that the process died.")
 def test_firecracker_killed_while_running(service):
-    # Kill the Firecracker process of a running VM. After some seconds, the service must mark the VM failed.
-    # This test fails today. It must pass when the reconciler loop exists (goal 3).
+    # Kill the Firecracker process of a running VM. The reconciler marks the VM failed and removes its files.
     service.start()
     vm = service.create_running_vm()
     os.kill(firecracker_processes(service.work)[vm["id"]], signal.SIGKILL)
     wait_until(lambda: service.call("GET", f"/vms/{vm['id']}")[1]["state"] == "failed", 15, "the VM becomes failed")
+    assert "died" in service.call("GET", f"/vms/{vm['id']}")[1]["error"]
     assert host_problems(service.work, service.db) == []
+
+    # The dead VM does not use a capacity slot. A new VM starts.
+    assert service.call("GET", "/stats")[1]["running"] == 0
+    service.create_running_vm()
+
+
+def test_reconciler_leaves_healthy_vms_alone(service):
+    # Run the reconciler for several passes. A healthy VM must stay running.
+    service.start()
+    vm = service.create_running_vm()
+    time.sleep(5)
+    assert service.call("GET", f"/vms/{vm['id']}")[1]["state"] == "running"
+    assert vm["id"] in firecracker_processes(service.work)
+
+
+def test_reconciler_kills_a_stray_process(service):
+    # A process runs for a VM that the database calls stopped. Nobody owns it. The reconciler kills it.
+    service.start()
+    vm = service.create_running_vm()
+    with sqlite3.connect(service.db) as db:
+        db.execute("UPDATE vms SET state = 'stopped' WHERE id = ?", (vm["id"],))
+    wait_until(lambda: vm["id"] not in firecracker_processes(service.work), 15, "the stray process is killed")
+    wait_until(lambda: host_problems(service.work, service.db) == [], 15, "the host is clean")

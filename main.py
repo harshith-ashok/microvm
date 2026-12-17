@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import random
 import time
@@ -58,6 +59,12 @@ class FakeDriver:
     async def exec(self, vm_id: str, cmd: str, timeout: float = 10.0) -> dict:
         raise RuntimeError("the fake driver has no guest to run commands in")
 
+    async def alive_ids(self) -> set[str]:
+        return set(self.resources)
+
+    async def known_ids(self) -> set[str]:
+        return set(self.resources)
+
     async def stop(self, vm_id: str) -> None:
         """Must be idempotent: stopping something that is already gone is not an error."""
         self.stop_calls += 1
@@ -77,6 +84,8 @@ else:
     driver = FakeDriver()
 BOOT_TIMEOUT = float(os.environ.get("BOOT_TIMEOUT", "5"))   # seconds
 MAX_LIVE = int(os.environ.get("MAX_LIVE", "100"))           # VMs allowed to exist at once
+RECONCILE_INTERVAL = float(os.environ.get("RECONCILE_INTERVAL", "5"))   # seconds between passes. 0 turns it off.
+log = logging.getLogger("microvm")
 BOOTS: dict[str, asyncio.Task] = {}       # VMs booting right now
 STOPS: dict[str, asyncio.Task] = {}       # VMs being stopped right now
 
@@ -193,12 +202,66 @@ async def recover() -> int:
     return settled
 
 
+async def reconcile_once() -> dict[str, list[str]]:
+    """One pass. Make the host match the database. Returns the ids that it fixed.
+
+    Order matters, because the host changes while we look:
+      dead:  read the database first, then look at the host. A VM that was running when we read
+             the database has had its process for a long time, so a missing process is real.
+      stray: look at the host first, then read the database. A VM gets its database row before
+             it gets any file or process, so a VM that is on the host is already in the database."""
+    fixed: dict[str, list[str]] = {"dead": [], "stray": []}
+
+    running = [vm["id"] for vm in store.list_by_states({State.RUNNING})]
+    if running:
+        alive = await driver.alive_ids()
+        for vm_id in running:
+            if vm_id in alive:
+                continue
+            reason = "microVM process died (found by the reconciler)"
+            # Compare-and-set. If a delete got there first, this does nothing.
+            if store.transition(vm_id, {State.RUNNING}, State.FAILED, error=reason, note=reason):
+                await cleanup(vm_id)         # if this fails, the stray step below tries again
+                fixed["dead"].append(vm_id)
+
+    on_host = await driver.known_ids()
+    if on_host:
+        wanted = {vm["id"] for vm in store.list_by_states(ACTIVE)}
+        for vm_id in sorted(on_host - wanted):
+            await cleanup(vm_id)
+            fixed["stray"].append(vm_id)
+    return fixed
+
+
+async def reconcile_loop(stop: asyncio.Event) -> None:
+    """Run a pass every RECONCILE_INTERVAL seconds. A pass is never cut in half: the loop
+    checks `stop` only between passes."""
+    while True:
+        try:
+            await asyncio.wait_for(stop.wait(), RECONCILE_INTERVAL)
+            return
+        except asyncio.TimeoutError:
+            pass
+        try:
+            fixed = await reconcile_once()
+        except Exception:
+            log.exception("reconcile pass failed")     # keep going: the next pass may work
+        else:
+            if fixed["dead"] or fixed["stray"]:
+                log.warning("reconciler fixed: %s", fixed)
+
+
 @asynccontextmanager
 async def lifespan(_app):
     await recover()
+    stop = asyncio.Event()
+    reconciler = asyncio.create_task(reconcile_loop(stop)) if RECONCILE_INTERVAL > 0 else None
     try:
         yield
     finally:
+        stop.set()
+        if reconciler:
+            await reconciler
         await shutdown_all()
 
 

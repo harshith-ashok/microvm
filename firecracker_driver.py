@@ -76,7 +76,7 @@ class FirecrackerDriver:
             vsock=env.get("MICROVM_VSOCK") == "1",
         )
 
-    #  paths ---
+    # ---- paths ---------------------------------------------------------------------------
 
     def _check(self, vm_id: str) -> None:
         if not ID_PATTERN.match(vm_id):
@@ -88,7 +88,7 @@ class FirecrackerDriver:
     def _pidfile(self, vm_id: str) -> Path:
         return self._path(vm_id, "pid")
 
-    #  boot 
+    # ---- boot ----------------------------------------------------------------------------
 
     async def boot(self, vm_id: str, vcpus: int = 1, mem_mib: int = 128) -> dict[str, float]:
         """Returns how long each phase took, in milliseconds. Raises DriverError on any failure.
@@ -236,7 +236,7 @@ class FirecrackerDriver:
             raise DriverError(f"firecracker exited with code {handle.proc.returncode} during boot: {self._tail(handle)}")
         raise DriverError(f"guest never printed {self._ready_marker!r} within {self._ready_timeout}s: {self._tail(handle)}")
 
-    #  stop 
+    # ---- stop ----------------------------------------------------------------------------
 
     async def stop(self, vm_id: str) -> None:
         """Idempotent. Works for a VM this driver started AND for one a previous (dead) service
@@ -257,7 +257,47 @@ class FirecrackerDriver:
         for leftover in self._work.glob(f"{vm_id}.vsock*"):      # the device also makes <id>.vsock_<port> files
             leftover.unlink(missing_ok=True)
 
-    #  exec 
+    # ---- inspection ----------------------------------------------------------------------
+    # The reconciler uses these two methods. They look at the host. They do not change it.
+
+    async def alive_ids(self) -> set[str]:
+        """The ids of the VMs that have a live Firecracker process right now."""
+        return await asyncio.to_thread(self._alive_ids)
+
+    async def known_ids(self) -> set[str]:
+        """The ids that have a live process or leave a file in the work folder. The work folder
+        belongs to the driver. Log files are not counted: a kept log is not a leak."""
+        return await asyncio.to_thread(self._known_ids)
+
+    def _alive_ids(self) -> set[str]:
+        ids = {vm_id for vm_id, handle in list(self._handles.items()) if handle.proc.returncode is None}
+        if sys.platform != "linux":
+            return ids
+        prefix = str(self._work) + "/"
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue                                    # the process ended while we looked
+            for arg in argv:
+                text = arg.decode(errors="replace")
+                if text.startswith(prefix) and text.endswith(".sock"):
+                    vm_id = text[len(prefix):-len(".sock")]
+                    if ID_PATTERN.match(vm_id) and not self._zombie(int(entry.name)):
+                        ids.add(vm_id)
+        return ids
+
+    def _known_ids(self) -> set[str]:
+        ids = self._alive_ids()
+        for file in self._work.iterdir():
+            stem, _, ext = file.name.partition(".")
+            if (ext in ("sock", "ext4", "pid") or ext.startswith("vsock")) and ID_PATTERN.match(stem):
+                ids.add(stem)
+        return ids
+
+    # ---- exec ----------------------------------------------------------------------------
 
     async def exec(self, vm_id: str, cmd: str, timeout: float = 10.0) -> dict:
         """Run `sh -c cmd` inside the guest. Returns exit_code, stdout, stderr, timed_out, duration_ms.
