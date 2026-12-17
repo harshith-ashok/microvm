@@ -28,7 +28,7 @@ def plant(env, state: str, *, leave_orphan: bool = True) -> str:
     return vm_id
 
 
-# ---- DELETE -------------------------------------------------------------------------
+#  DELETE ---
 
 async def test_delete_stops_a_running_vm_and_records_the_path(env):
     vm = (await env.client.post("/vms", {}, key=new_key())).json()
@@ -118,7 +118,7 @@ async def test_delete_racing_the_end_of_a_boot_never_leaves_a_ghost(env):
     assert env.driver.resources == set()
 
 
-# ---- capacity -------------------------------------------------------------------------
+#  capacity ---
 
 async def test_capacity_cap_is_never_exceeded_under_a_race(env, monkeypatch):
     monkeypatch.setattr(main, "MAX_LIVE", 10)
@@ -158,7 +158,7 @@ async def test_failed_boots_do_not_use_up_capacity(env, monkeypatch):
     assert (await env.client.post("/vms", {}, key=new_key())).status_code == 201
 
 
-# ---- graceful shutdown ----------------------------------------------------------------
+#  graceful shutdown 
 
 async def test_shutdown_stops_every_vm_including_ones_mid_boot(env):
     running = await asyncio.gather(*(env.client.post("/vms", {}, key=new_key()) for _ in range(20)))
@@ -182,7 +182,7 @@ async def test_shutdown_with_nothing_running_is_fine(env):
     assert (await env.client.get("/stats")).json()["total"] == 0
 
 
-# ---- restart recovery -----------------------------------------------------------------
+#  restart recovery -
 
 async def test_recovery_settles_vms_left_behind_by_a_crash(env):
     ids = {s: plant(env, s)

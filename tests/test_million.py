@@ -76,7 +76,7 @@ async def test_a_million_vm_lifecycles(env, capsys, monkeypatch):
     await asyncio.gather(*(worker() for _ in range(WORKERS)))
     elapsed = time.perf_counter() - started
 
-    # ---- the service must be correct at this size ------------------------------------
+    #  the service must be correct at this size 
     assert not errors, f"{len(errors)} non-201 responses, e.g. {errors[:5]}"
     stats = (await env.client.get("/stats")).json()
     assert stats["total"] == N and stats["stopped"] == N and stats["running"] == 0
@@ -85,7 +85,7 @@ async def test_a_million_vm_lifecycles(env, capsys, monkeypatch):
     # nothing leaked across a million cycles
     assert env.driver.resources == set()
 
-    # ---- lookups must stay fast: primary-key reads and unique-key replays -------------
+    #  lookups must stay fast: primary-key reads and unique-key replays -
     random.shuffle(sample_keys)
     get_ms, replay_ms = [], []
     for key, vm_id in sample_keys[:500]:
@@ -102,7 +102,7 @@ async def test_a_million_vm_lifecycles(env, capsys, monkeypatch):
     # replays booted nothing
     assert env.driver.boot_calls == N
 
-    # ---- paging through the list stays cheap per page (keyset, not OFFSET) ------------
+    #  paging through the list stays cheap per page (keyset, not OFFSET) 
     t0 = time.perf_counter()
     page = (await env.client.get(f"/vms?limit=1000&after={max(0, N - 1000)}")).json()
     last_page_ms = (time.perf_counter() - t0) * 1000

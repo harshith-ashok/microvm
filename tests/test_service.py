@@ -25,7 +25,7 @@ async def all_vms(client) -> list[dict]:
         after = page["next"]
 
 
-# ---- basics ---------------------------------------------------------------------
+#  basics -
 
 async def test_create_returns_running_vm_with_full_history(env):
     r = await env.client.post("/vms", {"vcpus": 2}, key=new_key())
@@ -52,7 +52,7 @@ async def test_invalid_input_is_rejected_with_422(env, body):
     assert env.driver.boot_calls == 0          # rejected before any work
 
 
-# ---- scenario 1: many distinct VMs at once ------------------------------------------
+#  scenario 1: many distinct VMs at once --
 
 async def test_many_distinct_creates(env):
     n = 100
@@ -63,7 +63,7 @@ async def test_many_distinct_creates(env):
     assert (await env.client.get("/stats")).json()["running"] == n
 
 
-# ---- scenario 2: duplicate storm ------------------------------------------------------
+#  scenario 2: duplicate storm --
 
 async def test_duplicate_storm_creates_exactly_one_vm_per_key(env):
     keys, repeats = [new_key() for _ in range(30)], 10
@@ -100,7 +100,7 @@ async def test_duplicate_arriving_while_first_is_still_booting(env):
     assert env.driver.boot_calls == 1
 
 
-# ---- scenario 3: same key, different body -------------------------------------------
+#  scenario 3: same key, different body ---
 
 async def test_key_reuse_with_different_body_is_409(env):
     key = new_key()
@@ -114,7 +114,7 @@ async def test_requests_without_a_key_are_independent(env):
     assert rs[0].json()["id"] != rs[1].json()["id"]
 
 
-# ---- failures -----------------------------------------------------------------------
+#  failures -
 
 async def test_boot_failure_is_recorded_and_returns_502(env):
     env.driver.fail_next = True
@@ -142,7 +142,7 @@ async def test_retry_with_new_key_after_failure_gets_a_fresh_attempt(env):
     assert (await env.client.post("/vms", {}, key=new_key())).status_code == 201
 
 
-# ---- scenario 4: invariants under mixed success and failure ---------------------------
+#  scenario 4: invariants under mixed success and failure ---
 
 async def test_invariants_hold_under_load_with_failures(env):
     random.seed(7)
@@ -164,7 +164,7 @@ async def test_invariants_hold_under_load_with_failures(env):
     assert stats["running"] + stats["failed"] == stats["total"] == 200
 
 
-# ---- persistence -------------------------------------------------------------------
+#  persistence ---
 
 async def test_state_survives_a_restart(env):
     key = new_key()
@@ -184,7 +184,7 @@ async def test_database_itself_rejects_a_duplicate_key(env):
         {**vm, "id": "b"}, 100) is InsertResult.DUPLICATE_KEY
 
 
-# ---- pagination ---------------------------------------------------------------------
+#  pagination -
 
 async def test_list_is_paginated_without_gaps_or_repeats(env):
     for i in range(25):

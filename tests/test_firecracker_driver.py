@@ -85,7 +85,7 @@ async def died(proc, within=3.0) -> bool:
     return True
 
 
-# ---- a good boot ----------------------------------------------------------------------
+#  a good boot 
 
 async def test_boot_sends_the_four_requests_in_a_valid_order(driver, fc_paths):
     vm_id = new_id()
@@ -173,7 +173,7 @@ async def test_the_cp_disk_strategy_makes_a_correct_copy(fc_paths):
         await driver.stop(vm_id)
 
 
-# ---- stopping -------------------------------------------------------------------------
+#  stopping ---
 
 async def test_stop_kills_the_process_and_removes_every_file(driver, fc_paths):
     vm_id = new_id()
@@ -201,7 +201,7 @@ async def test_vm_ids_cannot_escape_the_work_directory(driver):
         await driver.stop("../x")
 
 
-# ---- failures at every step leave nothing behind ----------------------------------------
+#  failures at every step leave nothing behind 
 
 @pytest.mark.parametrize("step", ["/machine-config", "/boot-source", "/drives/rootfs", "/actions"])
 async def test_a_rejected_request_raises_with_firecrackers_message_and_cleans_up(fc_paths, monkeypatch, step):
@@ -282,7 +282,7 @@ async def test_cancelling_a_boot_midway_and_then_stopping_leaves_nothing(fc_path
     assert await died(proc) and leftovers(fc_paths) == []
 
 
-# ---- orphans: a crash of the service must not leave VMs behind ---------------------------
+#  orphans: a crash of the service must not leave VMs behind ---
 
 async def test_a_new_driver_can_stop_a_vm_started_by_a_dead_one(fc_paths):
     old = make_driver(fc_paths)
@@ -325,7 +325,7 @@ async def test_a_recycled_pid_is_never_killed(fc_paths):
     assert leftovers(fc_paths) == []
 
 
-# ---- through the whole service ------------------------------------------------------------
+#  through the whole service 
 
 @pytest.fixture
 def served(env, fc_paths, monkeypatch):

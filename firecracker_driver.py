@@ -7,6 +7,7 @@ Everything one VM owns lives in one work directory, named after its id:
     <workdir>/<id>.sock   the API socket      <workdir>/<id>.ext4   its private copy of the disk
     <workdir>/<id>.pid    the process id      <workdir>/<id>.log    the serial console (kept for debugging
                                                                     only if KEEP_LOGS is set)
+    <workdir>/<id>.vsock  host side of the vsock device, only when vsock is on (used by exec)
 """
 import asyncio
 import json
@@ -20,6 +21,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 READY_MARKER = "login:"
+AGENT_PORT = 5000                                      # the guest agent listens here (guest/agent.c)
+GUEST_CID = 3
+EXEC_REPLY_LIMIT = 16 << 20                            # one JSON line: two 1 MiB streams, up to 6x bigger once escaped                                          # any value above 2 will do: one VM per socket
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")     # a vm id becomes part of a file name: keep it boring
 
 
@@ -40,7 +44,7 @@ class FirecrackerDriver:
                  boot_args: str = "keep_bootcon console=ttyS0 reboot=k panic=1",
                  socket_wait: float = 2.0, ready_timeout: float = 10.0, term_grace: float = 1.0,
                  wait_for: str = "console", disk_strategy: str = "copy", keep_logs: bool = False,
-                 ready_marker: str = READY_MARKER) -> None:
+                 ready_marker: str = READY_MARKER, vsock: bool = False) -> None:
         if wait_for not in ("console", "started"):
             raise ValueError("wait_for must be 'console' or 'started'")
         if disk_strategy not in ("copy", "cp"):
@@ -51,6 +55,7 @@ class FirecrackerDriver:
         self._socket_wait, self._ready_timeout, self._term_grace = socket_wait, ready_timeout, term_grace
         self._wait_for, self._disk_strategy, self._keep_logs = wait_for, disk_strategy, keep_logs
         self._ready_marker = ready_marker
+        self._vsock = vsock
         self._handles: dict[str, Handle] = {}
         self._work.mkdir(parents=True, exist_ok=True)
 
@@ -68,9 +73,10 @@ class FirecrackerDriver:
             keep_logs=env.get("MICROVM_KEEP_LOGS") == "1",
             boot_args=env.get("MICROVM_BOOT_ARGS", "keep_bootcon console=ttyS0 reboot=k panic=1"),
             ready_marker=env.get("MICROVM_READY_MARKER", READY_MARKER),
+            vsock=env.get("MICROVM_VSOCK") == "1",
         )
 
-    # ---- paths ---------------------------------------------------------------------------
+    #  paths ---
 
     def _check(self, vm_id: str) -> None:
         if not ID_PATTERN.match(vm_id):
@@ -82,7 +88,7 @@ class FirecrackerDriver:
     def _pidfile(self, vm_id: str) -> Path:
         return self._path(vm_id, "pid")
 
-    # ---- boot ----------------------------------------------------------------------------
+    #  boot 
 
     async def boot(self, vm_id: str, vcpus: int = 1, mem_mib: int = 128) -> dict[str, float]:
         """Returns how long each phase took, in milliseconds. Raises DriverError on any failure.
@@ -125,6 +131,8 @@ class FirecrackerDriver:
         await self._put(sock, "/boot-source", {"kernel_image_path": self._kernel, "boot_args": self._boot_args}, handle)
         await self._put(sock, "/drives/rootfs", {"drive_id": "rootfs", "path_on_host": str(disk),
                                                  "is_root_device": True, "is_read_only": False}, handle)
+        if self._vsock:
+            await self._put(sock, "/vsock", {"guest_cid": GUEST_CID, "uds_path": str(self._path(vm_id, "vsock"))}, handle)
         lap("configure")
         await self._put(sock, "/actions", {"action_type": "InstanceStart"}, handle)
         lap("instance_start")
@@ -228,7 +236,7 @@ class FirecrackerDriver:
             raise DriverError(f"firecracker exited with code {handle.proc.returncode} during boot: {self._tail(handle)}")
         raise DriverError(f"guest never printed {self._ready_marker!r} within {self._ready_timeout}s: {self._tail(handle)}")
 
-    # ---- stop ----------------------------------------------------------------------------
+    #  stop 
 
     async def stop(self, vm_id: str) -> None:
         """Idempotent. Works for a VM this driver started AND for one a previous (dead) service
@@ -246,6 +254,43 @@ class FirecrackerDriver:
             await self._kill_orphan(vm_id)
         for ext in ("sock", "ext4", "pid") + (() if self._keep_logs else ("log",)):
             self._path(vm_id, ext).unlink(missing_ok=True)
+        for leftover in self._work.glob(f"{vm_id}.vsock*"):      # the device also makes <id>.vsock_<port> files
+            leftover.unlink(missing_ok=True)
+
+    #  exec 
+
+    async def exec(self, vm_id: str, cmd: str, timeout: float = 10.0) -> dict:
+        """Run `sh -c cmd` inside the guest. Returns exit_code, stdout, stderr, timed_out, duration_ms.
+        Firecracker shows the guest's vsock device as a unix socket on the host: connect to it, name the
+        agent's port with `CONNECT <port>`, then send one JSON line and read one JSON line back."""
+        self._check(vm_id)
+        path = self._path(vm_id, "vsock")
+        if not path.exists():
+            raise DriverError("this VM has no vsock device (start the service with MICROVM_VSOCK=1)")
+        started = time.perf_counter()
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(str(path), limit=EXEC_REPLY_LIMIT), 5.0)
+        except (OSError, asyncio.TimeoutError) as exc:
+            raise DriverError(f"cannot reach the vsock socket: {exc!r}") from exc
+        try:
+            writer.write(f"CONNECT {AGENT_PORT}\n".encode())
+            await writer.drain()
+            answer = await asyncio.wait_for(reader.readline(), 5.0)
+            if not answer.startswith(b"OK"):
+                raise DriverError(f"the guest agent did not accept the connection: {answer!r}")
+            writer.write(json.dumps({"cmd": cmd, "timeout": timeout}).encode() + b"\n")
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), timeout + 5.0)
+            if not line:
+                raise DriverError("the guest agent closed the connection without answering")
+            result = json.loads(line)
+        except (asyncio.TimeoutError, ConnectionError, ValueError) as exc:     # ValueError covers bad JSON and an oversized line
+            raise DriverError(f"exec failed: {exc!r}") from exc
+        finally:
+            writer.close()
+        result["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        return result
 
     async def _kill_process(self, proc: asyncio.subprocess.Process) -> None:
         if proc.returncode is not None:

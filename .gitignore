@@ -11,4 +11,5 @@ release-*/
 *.db-wal
 *.db-shm
 .DS_Store
-.gitignore
+.gitignoreguest/.cache/
+guest/.cache/

@@ -27,6 +27,11 @@ class CreateVM(BaseModel):
     mem_mib: int = Field(128, ge=64, le=4096)
 
 
+class ExecRequest(BaseModel):
+    cmd: str = Field(min_length=1, max_length=100_000)
+    timeout: float = Field(10, gt=0, le=60)               # seconds the command may run
+
+
 class FakeDriver:
     def __init__(self) -> None:
         self.fail_next = False
@@ -50,6 +55,9 @@ class FakeDriver:
             self.fail_next = False
             raise RuntimeError("simulated boot failure")
 
+    async def exec(self, vm_id: str, cmd: str, timeout: float = 10.0) -> dict:
+        raise RuntimeError("the fake driver has no guest to run commands in")
+
     async def stop(self, vm_id: str) -> None:
         """Must be idempotent: stopping something that is already gone is not an error."""
         self.stop_calls += 1
@@ -59,8 +67,7 @@ class FakeDriver:
 
 
 LIVE = {State.PENDING, State.STARTING, State.RUNNING}
-# states that still hold something on the host
-ACTIVE = LIVE | {State.STOPPING}
+ACTIVE = LIVE | {State.STOPPING}          # states that still hold something on the host
 
 store = Store(os.environ.get("MICROVM_DB", "microvm.db"))
 if os.environ.get("MICROVM_DRIVER") == "firecracker":
@@ -69,8 +76,7 @@ if os.environ.get("MICROVM_DRIVER") == "firecracker":
 else:
     driver = FakeDriver()
 BOOT_TIMEOUT = float(os.environ.get("BOOT_TIMEOUT", "5"))   # seconds
-# VMs allowed to exist at once
-MAX_LIVE = int(os.environ.get("MAX_LIVE", "100"))
+MAX_LIVE = int(os.environ.get("MAX_LIVE", "100"))           # VMs allowed to exist at once
 BOOTS: dict[str, asyncio.Task] = {}       # VMs booting right now
 STOPS: dict[str, asyncio.Task] = {}       # VMs being stopped right now
 
@@ -88,8 +94,7 @@ async def wait_for_boot(vm_id: str) -> None:
     boot = BOOTS.get(vm_id)
     if boot is not None:
         try:
-            # shield: a dropped client must not abort the boot
-            await asyncio.shield(boot)
+            await asyncio.shield(boot)       # shield: a dropped client must not abort the boot
         except asyncio.CancelledError:
             if not boot.cancelled():         # we were cancelled, so propagate
                 raise
@@ -122,19 +127,15 @@ async def boot_vm(vm_id: str) -> None:
             reason = f"boot timed out after {BOOT_TIMEOUT}s"
         else:
             reason = f"{type(exc).__name__}: {exc}"
-        # remove the half-built VM
-        cleanup_error = await cleanup(vm_id)
+        cleanup_error = await cleanup(vm_id)             # remove the half-built VM
         if cleanup_error:
             reason += f" (cleanup also failed: {cleanup_error})"
-        store.transition(vm_id, {State.STARTING},
-                         State.FAILED, error=reason, note=reason)
+        store.transition(vm_id, {State.STARTING}, State.FAILED, error=reason, note=reason)
         return
     boot_ms = round((time.perf_counter() - started) * 1000, 1)
     # False here means a delete got in first. stop_vm owns the cleanup in that case.
-    # the real driver reports where the time went
-    note = f"boot phases (ms): {phases}" if phases else None
-    store.transition(vm_id, {State.STARTING},
-                     State.RUNNING, boot_ms=boot_ms, note=note)
+    note = f"boot phases (ms): {phases}" if phases else None   # the real driver reports where the time went
+    store.transition(vm_id, {State.STARTING}, State.RUNNING, boot_ms=boot_ms, note=note)
 
 
 async def stop_vm(vm_id: str) -> None:
@@ -146,8 +147,7 @@ async def stop_vm(vm_id: str) -> None:
     error = await cleanup(vm_id)
     if error:
         reason = f"stop failed: {error}"
-        store.transition(vm_id, {State.STOPPING},
-                         State.FAILED, error=reason, note=reason)
+        store.transition(vm_id, {State.STOPPING}, State.FAILED, error=reason, note=reason)
     else:
         store.transition(vm_id, {State.STOPPING}, State.STOPPED)
 
@@ -161,8 +161,7 @@ async def delete_by_id(vm_id: str) -> dict | None:
         return vm
     task = STOPS.get(vm_id)
     if task is None:
-        # exactly one caller wins this
-        if store.transition(vm_id, LIVE, State.STOPPING):
+        if store.transition(vm_id, LIVE, State.STOPPING):     # exactly one caller wins this
             task = spawn(STOPS, vm_id, stop_vm(vm_id))
         else:
             task = STOPS.get(vm_id)
@@ -182,17 +181,14 @@ async def recover() -> int:
     settled = 0
     for vm in store.list_by_states(ACTIVE):
         before = State(vm["state"])
-        # kill whatever the dead process left
-        error = await cleanup(vm["id"])
+        error = await cleanup(vm["id"])                  # kill whatever the dead process left
         if before is State.STOPPING and error is None:
-            store.transition(
-                vm["id"], {before}, State.STOPPED, note="finished stopping after restart")
+            store.transition(vm["id"], {before}, State.STOPPED, note="finished stopping after restart")
         else:
             reason = "orphaned by service restart"
             if error:
                 reason += f" (cleanup also failed: {error})"
-            store.transition(vm["id"], {before},
-                             State.FAILED, error=reason, note=reason)
+            store.transition(vm["id"], {before}, State.FAILED, error=reason, note=reason)
         settled += 1
     return settled
 
@@ -231,17 +227,14 @@ async def create_vm(body: CreateVM, idempotency_key: str | None = Header(default
         # Someone already used this key. Return THEIR vm; never boot a second one.
         existing = store.get_by_key(idempotency_key)
         if (existing["vcpus"], existing["mem_mib"]) != (body.vcpus, body.mem_mib):
-            raise HTTPException(
-                status_code=409, detail="Idempotency-Key reused with a different request")
-        # first request still booting: wait for it
-        await wait_for_boot(existing["id"])
+            raise HTTPException(status_code=409, detail="Idempotency-Key reused with a different request")
+        await wait_for_boot(existing["id"])              # first request still booting: wait for it
         current = store.get(existing["id"])
         return JSONResponse(current, status_code=502 if current["state"] == "failed" else 200)
 
     spawn(BOOTS, vm["id"], boot_vm(vm["id"]))
     await wait_for_boot(vm["id"])
-    # the database is the truth, not our copy
-    current = store.get(vm["id"])
+    current = store.get(vm["id"])                        # the database is the truth, not our copy
     return JSONResponse(current, status_code=502 if current["state"] == "failed" else 201)
 
 
@@ -253,10 +246,23 @@ async def delete_vm(vm_id: str):
     return vm
 
 
+@app.post("/vms/{vm_id}/exec")
+async def exec_vm(vm_id: str, body: ExecRequest):
+    """Run a command inside a running VM. Not idempotent: every call runs the command again."""
+    vm = store.get(vm_id)
+    if vm is None:
+        raise HTTPException(status_code=404, detail="vm not found")
+    if vm["state"] != State.RUNNING.value:
+        raise HTTPException(status_code=409, detail=f"vm is {vm['state']}, exec needs a running vm")
+    try:
+        return await driver.exec(vm_id, body.cmd, body.timeout)
+    except Exception as exc:                     # the VM may be deleted or the agent unreachable
+        raise HTTPException(status_code=502, detail=f"exec failed: {type(exc).__name__}: {exc}")
+
+
 @app.get("/vms")
 async def list_vms(limit: int = 100, after: int = 0):
-    vms, next_after = store.list(
-        limit=max(1, min(limit, 1000)), after=max(0, after))
+    vms, next_after = store.list(limit=max(1, min(limit, 1000)), after=max(0, after))
     return {"vms": vms, "next": next_after}
 
 

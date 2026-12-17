@@ -50,6 +50,7 @@ async def main() -> None:
     started = asyncio.Event()
 
     async def boot_guest() -> None:
+
         say("[    0.000000] Booting Linux on physical CPU 0x0000000000")
         await asyncio.sleep(BOOT_MS / 1000)
         say("[    0.031000] Run /sbin/init as init process")

@@ -46,7 +46,7 @@ class Experiment:
     env: dict[str, str] = field(default_factory=dict)
 
 
-# ---- helpers ---------------------------------------------------------------------------
+#  helpers -
 
 def build_image(path: Path, size_mb: int, journal: bool) -> Path:
     """Build an ext4 image from MIN_ROOTFS_DIR without root (mkfs.ext4 -d)."""
@@ -141,7 +141,7 @@ class Service:
         self.log.close()
 
 
-# ---- the run ---------------------------------------------------------------------------
+#  the run -
 
 def run(exp: Experiment) -> int:
     ap = argparse.ArgumentParser(description=f"{exp.label}: {exp.hypothesis}")

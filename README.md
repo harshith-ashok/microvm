@@ -10,15 +10,17 @@ A FastAPI service that boots and stops Firecracker microVMs on request and keeps
 | --- | --- | --- |
 | API and state machine | `main.py` | routes, boot and stop logic, shutdown, recovery |
 | Store | `store.py` | SQLite: atomic insert, compare-and-set transitions, history |
-| Real driver | `firecracker_driver.py` | boots and kills Firecracker processes |
+| Real driver | `firecracker_driver.py` | boots and kills Firecracker processes, runs commands in them |
 | Fake driver | `FakeDriver` in `main.py` | pretends to boot, for tests and load tests |
-| Fake binary | `fake_firecracker.py` | stands in for `firecracker` so the real driver can be tested without KVM |
+| Fake binary | `fake_firecracker.py` | stands in for `firecracker` so the boot and failure paths of the real driver can be tested without KVM |
+| Guest agent | `guest/agent.py` | runs inside the VM, executes commands the host sends over vsock |
 
 The service talks to a driver through two calls, so the fake and the real one are interchangeable:
 
 ```python
 await driver.boot(vm_id, vcpus, mem_mib)   # returns phase timings when the VM is up, raises if it cannot be
 await driver.stop(vm_id)                   # idempotent, removes everything the VM created
+await driver.exec(vm_id, cmd, timeout)     # runs a command in the guest, returns its output
 ```
 
 The driver is picked at startup: `MICROVM_DRIVER=firecracker` gives the real one, anything else the fake.
@@ -52,8 +54,9 @@ boot phases (ms): {'copy_disk': 10, 'spawn': 1, 'socket': 5, 'configure': 1, 'in
 
 ```
 main.py  store.py  firecracker_driver.py  fake_firecracker.py  env.sh
+guest/        agent.py  init  build.sh      the agent, the guest's /init, and the image builder
 tests/        conftest.py  test_service.py  test_failures.py  test_lifecycle.py
-              test_firecracker.py  test_million.py
+              test_firecracker.py  test_exec.py  test_million.py
 benchmarks/   common.py  run_all.py  one file per experiment
 logs/benchmarks/          one log per run, plus summary.md
 ```
@@ -69,6 +72,7 @@ Git: edit only on the Mac. The Ubuntu VM only pulls, using a read-only deploy ke
 | `POST /vms` + `Idempotency-Key` header, body `{"vcpus": 1-8, "mem_mib": 64-4096}` | `201` (`200` on a replay) | `422` bad input, `409` key reused with a different body, `502` boot failed, `503` at capacity (`Retry-After: 1`) |
 | `GET /vms/{id}` | `200` with the VM and its history | `404` |
 | `GET /vms?limit=&after=` | `200`, `{"vms": [...], "next": N or null}` | |
+| `POST /vms/{id}/exec`, body `{"cmd": "...", "timeout": 10}` (timeout 0-60 s) | `200`, `{exit_code, stdout, stderr, timed_out, duration_ms}` | `404`, `409` VM is not `running`, `422` bad input, `502` the guest could not be reached |
 | `DELETE /vms/{id}` | `200`, the VM as `stopped` | `404` |
 | `GET /stats` | `200`, count per state | |
 
@@ -80,6 +84,7 @@ Behaviour:
 - a duplicate that arrives while the first is still booting waits for the same boot
 - `DELETE` waits until the VM has stopped and is safe to repeat. Deleting a `failed` or `stopped` VM changes nothing
 - a `POST` whose VM is deleted mid-boot returns the VM as `stopped`
+- `exec` is not idempotent: every call runs the command again. A command that exceeds its timeout is killed with everything it started, and `timed_out` is `true`. Each of `stdout` and `stderr` is cut at 1 MiB. A failed exec does not change the VM's state
 - capacity is `MAX_LIVE` (default 100). `pending`, `starting`, `running` and `stopping` count. `failed` and `stopped` do not. A replay still works when the service is full
 
 ---
@@ -156,9 +161,13 @@ SQLite in WAL mode with `synchronous=NORMAL`: no wait for the disk on every comm
 | `instance_start` | `PUT /actions {"action_type": "InstanceStart"}` |
 | `guest_ready` | wait until the guest console prints the ready marker |
 
+With `MICROVM_VSOCK=1`, `configure` also sends `PUT /vsock` (`guest_cid` 3, `uds_path` `<workdir>/<id>.vsock`).
+
 **Readiness.** The only signal from the guest is its serial console, which firecracker writes to its stdout. A reader task drains that pipe for the VM's whole life and searches a rolling 8 KB buffer for the marker, because text arrives in pieces of any size, even one character at a time.
 
 **Stop.** SIGTERM, then SIGKILL, then the socket, disk, pid file and log are removed. If the service itself crashed, a new driver finds the old process from the pid file (or by searching `/proc`) and checks that its command line names that VM's socket before killing it, so a recycled pid is never killed.
+
+**Exec.** Firecracker exposes the guest's vsock device as a unix socket on the host. `exec()` connects to `<id>.vsock`, sends `CONNECT 5000` (the agent's port), then one JSON line `{"cmd", "timeout"}` and reads one JSON line back: `{exit_code, stdout, stderr, timed_out}`. One connection serves one command. In the guest, `agent.py` runs `sh -c <cmd>` in its own process group (so a timeout kills everything the command started), cuts each stream at 1 MiB, and handles connections in parallel threads. The exit code is `128 + signal` if the command was killed. The agent is PID 1 (`init` ends with `exec python3 /agent.py`), so if it crashes the VM exits instead of lingering without a way in. It prints the ready marker only once it is listening, so a `running` VM can run commands.
 
 **VM ids** become part of file names, so they must match `^[A-Za-z0-9_-]{1,64}$`. This stops an id from escaping the work directory.
 
@@ -179,6 +188,7 @@ Read from the environment of the shell that starts uvicorn. They live in `env.sh
 | `MICROVM_WAIT_FOR` | `console` | `started` returns as soon as `InstanceStart` is accepted |
 | `MICROVM_DISK` | `copy` | `cp` uses a sparse `cp` |
 | `MICROVM_KEEP_LOGS` | `0` | `1` keeps each VM's console in `<workdir>/<id>.log` |
+| `MICROVM_VSOCK` | `0` | `1` adds a vsock device to every VM. Needed for `exec`, with an image built by `guest/build.sh` |
 | `BOOT_TIMEOUT` | `5` | service-side limit in seconds. Must be above the ready timeout |
 | `MAX_LIVE` | `100` | VMs allowed at once |
 | `MICROVM_DB` | `microvm.db` | sqlite file |
@@ -234,7 +244,7 @@ truncate -s 1G ubuntu-24.04.ext4
 sudo mkfs.ext4 -d squashfs-root -F ubuntu-24.04.ext4
 ```
 
-**Minimal image.** The full Ubuntu image starts systemd and takes seconds. The minimal image holds a static `busybox` and one script, `/init`, run by the kernel through `init=/init`:
+**Minimal image (no agent).** The full Ubuntu image starts systemd and takes seconds. The minimal image holds a static `busybox` and one script, `/init`, run by the kernel through `init=/init`:
 
 ```sh
 #!/bin/sh
@@ -251,6 +261,19 @@ The sleep loop is required: if `/init` exits, the kernel panics. The `mount: dev
 ```bash
 truncate -s 64M ~/minimal.ext4
 mkfs.ext4 -F -q -d ~/rootfs-min -E root_owner=0:0 ~/minimal.ext4
+```
+
+**Agent image.** `guest/build.sh` builds the image from a recipe: it downloads a pinned Alpine Linux root filesystem (version in `ALPINE`, checksum verified), installs `python3` into it with `apk` inside a chroot, adds `guest/agent.py` and `guest/init`, and writes an ext4 file. It needs root for the chroot and network for the downloads:
+
+```bash
+sudo guest/build.sh ~/agent.ext4        # about 128 MB image, SIZE_MB changes it
+```
+
+`guest/init` mounts the pseudo filesystems and starts the agent. The kernel must have vsock built in (`CONFIG_VIRTIO_VSOCKETS=y`): `strings vmlinux-6.1.188 | grep -i vsock` shows `af_vsock` and `virtio_transport` if it does. Then:
+
+```bash
+export MICROVM_ROOTFS=~/agent.ext4 MICROVM_VSOCK=1 MICROVM_READY_MARKER=microvm-ready
+curl -X POST localhost:8000/vms/<id>/exec -H 'content-type: application/json' -d '{"cmd": "cat /etc/os-release; uname -r"}'
 ```
 
 `quiet loglevel=0` in the boot arguments matters: printing kernel messages over the serial console cost a third of the Ubuntu boot time.
@@ -271,7 +294,7 @@ If `boot_ms` is around 50 and there is no `boot phases` note, the service is run
 ## 6. Testing
 
 ```bash
-uv run pytest                                # 74 fast tests, about 10 seconds, no KVM needed
+uv run pytest                                # 81 tests without KVM in about 10 seconds. With `/dev/kvm` and the agent image settings, 8 more run against real VMs
 MILLION_N=20000 uv run pytest -m slow -s     # rehearsal
 uv run pytest -m slow -s                     # one million VM lifecycles
 ```
@@ -282,6 +305,7 @@ uv run pytest -m slow -s                     # one million VM lifecycles
 | `test_failures.py` | hung boots, failed boots, failed cleanup, a late boot after a failure, no leaks under mixed success, failure and hangs |
 | `test_lifecycle.py` | delete (idempotent, concurrent, mid-boot, racing the end of a boot), capacity under a race, shutdown, recovery |
 | `test_firecracker.py` | the real driver against the fake binary: a failure at each request, missing kernel or binary, early exit, missing socket, silent guest, cancelled boot, orphans with and without a pid file, recycled pid, console text arriving one character at a time, then POST, GET and DELETE through the service with a real process behind it |
+| `test_exec.py` | the endpoint's rules (404, 409, 422, 502) against the fake driver, then **real microVMs** (skipped without `/dev/kvm` and the agent image settings): output and exit codes, that it is the guest and not the host, a timeout killing the whole process group, the 1 MiB cap, parallel commands, two VMs not sharing a disk, files removed on stop, and a full POST, exec, DELETE through the service |
 | `test_million.py` | one million create-and-delete cycles |
 
 `fake_firecracker.py` creates the socket, answers the same requests, rejects what the real one rejects and prints a boot log ending in a login prompt. Its mode is set with `FAKE_FC_MODE`: `ok`, `fail:<path>`, `exit_early`, `no_socket`, `no_ready`, `slow_chars`, `slow_api:<ms>`. The driver's own code (spawning, sockets, HTTP, disk copies, killing) runs for real, only the hypervisor is fake. The tests build their own launcher script for it, so they do not depend on the executable bit.
@@ -372,7 +396,9 @@ Purge everything: stop the service, kill leftover `firecracker` processes, delet
 
 ## 9. Limits
 
-- A VM is empty: its `/init` prints the ready marker and sleeps. There is no way to run a command inside it, no network and no file transfer
+- inside a VM you can run commands (`exec`), but there is no file transfer and no network. The busybox-only image has no agent: `exec` needs an image from `guest/build.sh` and `MICROVM_VSOCK=1`
+- the agent runs commands as root inside the guest with no resource limits (no memory or process cap per command). The VM boundary is the isolation
+- orphaned processes inside a guest are never reaped: fine for short-lived VMs
 - one service process: `BOOTS` and `STOPS` are in memory. The database still prevents a double create, but a duplicate arriving mid-boot on another worker would not wait for the first
 - the capacity check is a `COUNT(*)`, so it slows as the number of occupying VMs grows
 - `DELETE` on a `failed` VM does not retry its cleanup, so a VM that failed with `cleanup also failed` stays that way
