@@ -1,0 +1,31 @@
+experiment : mem_128
+label      : mem 128 MiB
+hypothesis : Less guest memory means less to set up at boot, so a small gain is possible. Unknown on this setup.
+started    : 2026-12-16T02:25:30
+boot args  : console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init
+rootfs     : /home/harshith/minimal.ext4 (64 MB)
+vcpus/mem  : 1 / 128 MiB
+boots      : 2 warm-up + 10 measured
+
+boot  1 [warm-up] total  1200.4 ms   {'copy_disk': 82.46, 'spawn': 1.95, 'socket': 6.09, 'configure': 1.62, 'instance_start': 30.03, 'guest_ready': 1078.21}
+boot  2 [warm-up] total  1153.9 ms   {'copy_disk': 57.63, 'spawn': 0.8, 'socket': 5.71, 'configure': 1.17, 'instance_start': 20.06, 'guest_ready': 1068.57}
+boot  3 [measured] total  1134.6 ms   {'copy_disk': 21.82, 'spawn': 0.96, 'socket': 6.23, 'configure': 1.04, 'instance_start': 7.18, 'guest_ready': 1097.33}
+boot  4 [measured] total  1133.1 ms   {'copy_disk': 21.61, 'spawn': 0.73, 'socket': 5.88, 'configure': 1.03, 'instance_start': 16.91, 'guest_ready': 1086.92}
+boot  5 [measured] total  1189.9 ms   {'copy_disk': 28.0, 'spawn': 0.81, 'socket': 5.07, 'configure': 3.22, 'instance_start': 22.03, 'guest_ready': 1130.78}
+boot  6 [measured] total  1076.7 ms   {'copy_disk': 14.01, 'spawn': 0.75, 'socket': 4.99, 'configure': 1.12, 'instance_start': 15.43, 'guest_ready': 1040.44}
+boot  7 [measured] total  1163.6 ms   {'copy_disk': 13.79, 'spawn': 1.21, 'socket': 5.68, 'configure': 1.93, 'instance_start': 9.63, 'guest_ready': 1131.4}
+boot  8 [measured] total  1031.2 ms   {'copy_disk': 29.71, 'spawn': 1.54, 'socket': 5.4, 'configure': 1.23, 'instance_start': 15.76, 'guest_ready': 977.6}
+boot  9 [measured] total  1120.4 ms   {'copy_disk': 23.43, 'spawn': 1.8, 'socket': 0.08, 'configure': 1.37, 'instance_start': 10.01, 'guest_ready': 1083.68}
+boot 10 [measured] total  1136.7 ms   {'copy_disk': 16.39, 'spawn': 0.81, 'socket': 6.24, 'configure': 1.09, 'instance_start': 10.01, 'guest_ready': 1102.17}
+boot 11 [measured] total  1031.3 ms   {'copy_disk': 68.21, 'spawn': 2.17, 'socket': 5.96, 'configure': 0.92, 'instance_start': 10.34, 'guest_ready': 943.75}
+boot 12 [measured] total  1043.4 ms   {'copy_disk': 23.56, 'spawn': 1.09, 'socket': 6.21, 'configure': 1.27, 'instance_start': 10.53, 'guest_ready': 1000.69}
+
+boots ok        : 10/10
+copy_disk   med : 22.6 ms   (min 14, max 68)
+launch      med : 19.2 ms   (min 13, max 31)
+guest_ready med : 1085.3 ms   (min 944, max 1131)
+total       med : 1126.7 ms   (min 1031, max 1190)
+left behind     : ['1111f664f63f.log', '12a3eec41eb6.log', '144848616fec.log', '19b6cb909d4a.log', '19c6398ad9c1.log', '287609d7b05f.log', '2af807304346.log', '2e53ffe53769.log', '35893586e99f.log', '359798e54a5b.log', '3a0a86cb1af1.log', '3ab0041f695c.log', '45f84850ec5f.log', '461c8951236a.log', '47bb8d046e02.log', '518f4ebb5dc0.log', '556eb8ede422.log', '5d2db084c182.log', '60b3f0fe7bee.log', '6367f65b2b05.log', '657f23e1caeb.log', '65e344bf7931.log', '67e77f76e825.log', '68c88ded39c7.log', '68fa50bfbd24.log', '6bce2c53b524.log', '764984a3baee.log', '776cc7f72b8a.log', '88f84e0f245f.log', '8a964860a06f.log', '91fca2e96d07.log', 'a8dabce86a64.log', 'a94c578bdc0a.log', 'a9754939cabe.log', 'ba6133305fa5.log', 'c185040faaa1.log', 'c89c4ade2127.log', 'd0920a58e4ca.log', 'd266c4d921c0.log', 'dab9fcc6aef0.log', 'e00528e6181b.log', 'f1a9c04300dc.log', 'f8f9ac4ec4cd.log']
+
+log     : /home/harshith/microvm/logs/benchmarks/mem_128-20261216-022530.log
+summary : /home/harshith/microvm/logs/benchmarks/summary.md

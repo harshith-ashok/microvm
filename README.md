@@ -385,6 +385,59 @@ peak memory       109 MB        database size 430 MB
 
 Throughput stayed flat from 5k to 1M and nothing leaked. The 42 ms is queueing, one core is the limit. The capacity check counts occupying VMs on every create. Throughput fell from about 3,700 to 2,200 creates/s going from 5k to 20k VMs running at once. That is fine under a cap of 100.
 
+### 7.5 Snapshot restore
+
+**Why restore is needed.** A normal boot cannot get under 500 ms here. The fastest image takes about 1,080 ms, and the agent image takes 1,600 to 1,850 ms. The kernel alone takes about 600 ms (7.2). Restore skips both the kernel boot and `/init`: a new Firecracker process loads the saved memory and CPU state of a VM that has already booted, and the VM continues where it was paused.
+
+`benchmarks/snapshot_restore.py` boots one VM from the agent image, pauses it, saves its state (`PUT /snapshot/create`) and copies its disk. It then restores it 12 times (2 warm-up) and times each phase until the agent answers over vsock. Run it with `--cold` to drop the page cache before each restore.
+
+```bash
+MICROVM_ROOTFS=~/agent.ext4 uv run python benchmarks/snapshot_restore.py --cold
+```
+
+Median, in milliseconds, 10 measured restores, nested virtualization on an M3 Pro, 1 vcpu and 128 MiB:
+
+| phase | warm cache | cold cache |
+| --- | --- | --- |
+| copy the disk | 36.5 | 24.4 |
+| start Firecracker (process to API socket) | 2.7 | 3.5 |
+| `snapshot/load` | 5.4 | 9.4 |
+| first command answered by the agent | 304.5 | 298.3 |
+| **total** | **351.6** | **335.4** |
+
+All 10 restores were under 500 ms in every run (slowest 387 ms). A normal boot of the same image took 1,633 to 1,857 ms. After dropping the cache, the first restore of one run took 550 ms, so a restore after a long idle time can be slower. The page cache must hold the memory file.
+
+**The open question.** The first command takes 298 ms, 89% of the total. The other phases add up to about 40 ms.
+
+**Hypothesis: lazy memory loading.** After a restore the guest memory is mapped from the snapshot file. Each page is read the first time the guest touches it. Under nested virtualization each such fault should be expensive. The benchmark reads the page-fault counter of the Firecracker process around each command.
+
+| observation | result |
+| --- | --- |
+| attempts before the agent answered | always 1: the guest was reachable at once, so this is not a retry delay |
+| first command | 298 ms, about 1,080 page faults (4 MB) |
+| the next three commands | 43 ms each, about 24 faults each |
+| a command in a normally booted VM | 3.3 to 3.6 ms from the third command (38 and 17 ms for the first two) |
+| warm cache against cold cache | about the same, so disk reads are not the cause |
+
+**Verdict: partly supported.** If every fault cost the same, 1,080 faults in 298 ms is at most 276 µs per fault. That is high, but possible when virtualization runs inside a virtual machine. The later commands do not fit: 24 faults at that price is 7 ms, and they take 43 ms, against 3.4 ms in a VM that booted normally. So page faults explain some of the first command, not all of it, and something else keeps a restored guest slow for more than one command. The fault counter also misses slow accesses that need no page fault in the Firecracker process.
+
+**No fix is applied yet.** The next measurement splits the first command into three times: connecting to the vsock socket, the guest's `OK` reply to `CONNECT` (guest kernel), and the reply to the command (the Python agent).
+
+| result | meaning | fix to try |
+| --- | --- | --- |
+| the `OK` reply is slow | the cost is in the guest kernel after the resume | look at guest timers and the vsock reset event |
+| the `OK` reply is fast, the command reply is slow | the cost is in the agent (threads, `fork`, `exec`) | start commands with fewer pages touched, or measure a lighter agent |
+| faults dominate after all | memory loading is the cost | the `Uffd` memory backend, with a helper that loads pages ahead of time |
+
+Total restore time is already under the 500 ms goal, so a fix is an optimisation, not a requirement.
+
+**Not in the service yet.** The benchmark restores one VM at a time from fixed file paths. The service still boots cold. Before it can restore:
+
+- each VM needs its own disk file and vsock socket path (the snapshot remembers the paths it was made with)
+- a snapshot fixes the vcpus and memory, so there is one snapshot per size and other sizes still boot cold
+- the memory file must stay in the page cache, or the first restore after idle takes about 550 ms
+- the snapshot must be rebuilt when the image or the Firecracker binary changes
+
 ---
 
 ## 8. Troubleshooting
@@ -413,11 +466,12 @@ Purge everything: stop the service, kill leftover `firecracker` processes, delet
 - the agent runs commands as root inside the guest with no resource limits (no memory or process cap per command). The VM boundary is the isolation
 - orphaned processes inside a guest are never reaped: fine for short-lived VMs
 - one service process: `BOOTS` and `STOPS` are in memory. The database still prevents a double create, but a duplicate arriving mid-boot on another worker would not wait for the first
-- the capacity check is a `COUNT(*)`, so it slows as the number of occupying VMs grows
+- the capacity check is a `COUNT(*)` over the VMs that hold a slot, not over all VMs. Measured on a sandbox: about 25 µs with 100 occupied VMs (also with a million finished rows), and about 2.7 ms with 100,000. A boot takes over 1,000 ms, so this does not matter at the target size
 - `DELETE` on a `failed` VM does not retry its cleanup. The reconciler retries it at the next pass
 - every worker would run the reconciler. This is safe (compare-and-set) but wasteful. A leader lease fixes it
 - a reconciler pass scans `/proc` once, so it grows with the number of processes on the host
 - `MAX_LIVE` is a count. It does not check the host's memory or CPU
 - boot is about 1 s on the nested setup, of which the kernel is about 600 ms
+- snapshot restore is only a benchmark (7.5). The service still boots cold, so `POST /vms` takes 1 to 2 s, not under 500 ms
 - real VMs have been run one at a time, not 100 at once
 - no metrics endpoint or dashboard: boot phases exist only in each VM's history

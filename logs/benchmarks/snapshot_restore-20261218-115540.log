@@ -1,0 +1,46 @@
+experiment : snapshot_restore
+label      : snapshot restore: agent image
+hypothesis : Restoring a snapshot of a booted VM skips the kernel boot (about 600 ms) and init. If restore takes under 500 ms until the agent answers, the Build goal is possible.
+started    : 2026-12-18T11:55:40
+firecracker: /home/harshith/firecracker
+rootfs     : /home/harshith/agent.ext4 (128 MB)
+vcpus/mem  : 1 / 128 MiB
+page cache : dropped before each restore (cold)
+restores   : 2 warm-up + 10 measured
+
+cold boot for comparison (one boot): total 1857 ms, phases {'copy_disk': 24.89, 'spawn': 1.12, 'socket': 0.01, 'configure': 1.47, 'instance_start': 15.52, 'guest_ready': 1813.8}
+command time in the booted VM, before the snapshot (5 commands): [38.4, 17.2, 3.6, 3.4, 3.3] ms
+snapshot created in 205 ms. files: state 6 KiB, memory 128 MiB
+columns    : copy_disk | launch (process to API socket) | load (snapshot/load) | first_exec | total || exec attempts | first call | next execs
+
+restore  1 [warm-up] copy_disk   27.9 | launch    4.7 | load    8.4 | first_exec  305.2 | total  346.2 || attempts 1 | first_call 305.1 | next_exec 40.6 | faults first 1086 next 21
+restore  2 [warm-up] copy_disk   31.5 | launch    5.1 | load   12.8 | first_exec  306.7 | total  356.1 || attempts 1 | first_call 306.5 | next_exec 41.4 | faults first 1081 next 21
+restore  3 [measured] copy_disk   25.1 | launch    5.0 | load   10.2 | first_exec  309.2 | total  349.5 || attempts 1 | first_call 309.0 | next_exec 41.7 | faults first 1079 next 23
+restore  4 [measured] copy_disk   23.1 | launch    3.4 | load    9.5 | first_exec  303.5 | total  339.5 || attempts 1 | first_call 303.4 | next_exec 42.8 | faults first 1080 next 25
+restore  5 [measured] copy_disk   24.6 | launch    3.8 | load    8.8 | first_exec  298.0 | total  335.2 || attempts 1 | first_call 297.9 | next_exec 42.2 | faults first 1081 next 25
+restore  6 [measured] copy_disk   24.0 | launch    3.4 | load    9.7 | first_exec  293.8 | total  331.0 || attempts 1 | first_call 293.7 | next_exec 40.3 | faults first 1082 next 22
+restore  7 [measured] copy_disk   24.5 | launch    3.5 | load    8.5 | first_exec  298.1 | total  334.7 || attempts 1 | first_call 298.0 | next_exec 42.9 | faults first 1079 next 24
+restore  8 [measured] copy_disk   26.4 | launch    3.6 | load   11.2 | first_exec  306.7 | total  347.9 || attempts 1 | first_call 306.5 | next_exec 43.7 | faults first 1080 next 23
+restore  9 [measured] copy_disk   23.6 | launch    3.4 | load   10.1 | first_exec  298.5 | total  335.6 || attempts 1 | first_call 298.4 | next_exec 42.9 | faults first 1080 next 25
+restore 10 [measured] copy_disk   24.4 | launch    3.6 | load    9.2 | first_exec  297.3 | total  334.5 || attempts 1 | first_call 297.2 | next_exec 42.9 | faults first 1081 next 24
+restore 11 [measured] copy_disk   26.0 | launch    3.4 | load    8.6 | first_exec  297.8 | total  335.8 || attempts 1 | first_call 297.7 | next_exec 43.7 | faults first 1082 next 25
+restore 12 [measured] copy_disk   22.8 | launch    3.3 | load    9.4 | first_exec  299.2 | total  334.6 || attempts 1 | first_call 299.1 | next_exec 42.9 | faults first 1078 next 24
+
+restores ok     : 10/10
+copy_disk   med : 24.4 ms   (min 23, max 26)
+launch      med : 3.5 ms   (min 3, max 5)
+load        med : 9.4 ms   (min 9, max 11)
+first_exec  med : 298.3 ms   (min 294, max 309)
+total       med : 335.4 ms   (min 331, max 349)
+exec attempts med : 1.0   (min 1.0, max 1.0)
+first call  med : 298.2   (min 293.7, max 309.0)
+next 3 execs med : 42.9   (min 40.3, max 43.7)
+faults first med : 1080.0   (min 1078.0, max 1082.0)
+faults/next med : 24.0   (min 22.0, max 24.7)
+cost per page fault in the first call: about 276 us
+first_exec = attempts + the first call. A slow first call with few attempts means the guest answered late.
+next execs are the average of three commands run right after. If they are fast, the first answer paid a one-time cost.
+under 500 ms    : 10/10 restores
+
+log     : /home/harshith/microvm/logs/benchmarks/snapshot_restore-20261218-115540.log
+summary : /home/harshith/microvm/logs/benchmarks/summary.md

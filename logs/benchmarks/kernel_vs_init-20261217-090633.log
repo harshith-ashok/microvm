@@ -1,0 +1,36 @@
+experiment : kernel_vs_init
+label      : kernel vs init: uptime stamps from /init
+hypothesis : guest_ready is kernel boot + /init + time outside the guest clock. The stamps show which of the three is large, which decides whether an initramfs or a smaller kernel is worth trying.
+started    : 2026-12-17T09:06:33
+boot args  : console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init
+rootfs     : /home/harshith/microvm/benchmarks/images/min-stamped.ext4 (64 MB, /init prints /proc/uptime stamps)
+vcpus/mem  : 1 / 256 MiB
+boots      : 2 warm-up + 10 measured
+columns    : guest_ready | kernel -> init start | init start -> ready | outside the guest clock
+
+boot  1 [warm-up] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot  2 [warm-up] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot  3 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot  4 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot  5 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot  6 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot  7 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot  8 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot  9 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot 10 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot 11 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+boot 12 [measured] FAILED: DriverError: PUT /actions returned 400: Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13) Make sure the user launching the firecracker process is \
+configured on the /dev/kvm file's ACL.
+
+no successful boots, nothing to summarise

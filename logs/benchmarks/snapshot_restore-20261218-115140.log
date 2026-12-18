@@ -1,0 +1,37 @@
+experiment : snapshot_restore
+label      : snapshot restore: agent image
+hypothesis : Restoring a snapshot of a booted VM skips the kernel boot (about 600 ms) and init. If restore takes under 500 ms until the agent answers, the Build goal is possible.
+started    : 2026-12-18T11:51:40
+firecracker: /home/harshith/firecracker
+rootfs     : /home/harshith/agent.ext4 (128 MB)
+vcpus/mem  : 1 / 128 MiB
+page cache : warm: the files were just written
+restores   : 2 warm-up + 10 measured
+
+cold boot for comparison (one boot): total 1780 ms, phases {'copy_disk': 124.11, 'spawn': 1.92, 'socket': 5.66, 'configure': 1.27, 'instance_start': 29.23, 'guest_ready': 1618.11}
+snapshot created in 214 ms. files: state 6 KiB, memory 128 MiB
+columns    : copy_disk | launch (process to API socket) | load (snapshot/load) | first_exec | total
+
+restore  1 [warm-up] copy_disk   33.0 | launch    2.1 | load    3.8 | first_exec  298.7 | total  337.6
+restore  2 [warm-up] copy_disk   34.9 | launch    2.7 | load    5.3 | first_exec  317.5 | total  360.4
+restore  3 [measured] copy_disk   36.5 | launch    2.2 | load    5.3 | first_exec  313.8 | total  357.9
+restore  4 [measured] copy_disk   38.1 | launch    2.7 | load    5.2 | first_exec  300.1 | total  346.1
+restore  5 [measured] copy_disk   38.6 | launch    2.8 | load    6.1 | first_exec  305.0 | total  352.5
+restore  6 [measured] copy_disk   42.0 | launch    2.7 | load    6.1 | first_exec  301.1 | total  351.8
+restore  7 [measured] copy_disk   36.4 | launch    2.2 | load    5.2 | first_exec  311.9 | total  355.8
+restore  8 [measured] copy_disk   34.3 | launch    2.6 | load    7.5 | first_exec  304.0 | total  348.5
+restore  9 [measured] copy_disk   37.6 | launch    2.5 | load    4.9 | first_exec  341.5 | total  386.5
+restore 10 [measured] copy_disk   34.0 | launch    2.8 | load    5.4 | first_exec  302.6 | total  344.8
+restore 11 [measured] copy_disk   36.4 | launch    2.8 | load    5.5 | first_exec  306.7 | total  351.3
+restore 12 [measured] copy_disk   34.9 | launch    2.5 | load    5.0 | first_exec  301.8 | total  344.1
+
+restores ok     : 10/10
+copy_disk   med : 36.5 ms   (min 34, max 42)
+launch      med : 2.7 ms   (min 2, max 3)
+load        med : 5.4 ms   (min 5, max 8)
+first_exec  med : 304.5 ms   (min 300, max 341)
+total       med : 351.6 ms   (min 344, max 387)
+under 500 ms    : 10/10 restores
+
+log     : /home/harshith/microvm/logs/benchmarks/snapshot_restore-20261218-115140.log
+summary : /home/harshith/microvm/logs/benchmarks/summary.md
