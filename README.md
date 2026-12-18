@@ -555,3 +555,7 @@ Purge everything: stop the service, kill leftover `firecracker` processes, delet
 - a restore needs `MICROVM_SNAPSHOT_SIZES` (7.7) and covers only the sizes listed there. Other sizes boot cold, so `POST /vms` takes 1 to 2 s for them
 - real VMs have been run one at a time, not 100 at once
 - no metrics endpoint or dashboard: boot phases exist only in each VM's history
+
+## License
+
+MIT License. See `LICENSE`. Copyright 2026 Harshith Ashok.
