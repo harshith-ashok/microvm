@@ -9,6 +9,7 @@ host and the database agree. Run it with:
 The seed repeats the choice of actions. It does not repeat the timing. A failure may need a few runs to repeat.
 """
 
+import collections
 import http.client
 import json
 import os
@@ -52,6 +53,7 @@ class Monkey:
         self.seed = seed
         self.random = random.Random(seed)
         self.trace: list[str] = []
+        self.tally: collections.Counter = collections.Counter()   # how many times each thing happened
         self.started: dict[str, dict] = {}       # idempotency key -> the thread box of its create
         self.lock = threading.Lock()
 
@@ -59,6 +61,7 @@ class Monkey:
 
     def note(self, text: str) -> None:
         self.trace.append(text)
+        self.tally[text.split()[0] if not text.startswith("kill") else " ".join(text.split()[:2])] += 1
 
     def fail(self, text: str) -> None:
         # Stop the test. Show the seed and the last steps.
@@ -169,6 +172,7 @@ class Monkey:
             if "error" in box or "result" not in box:
                 self.fail(f"create {key[:6]} ended with {box.get('error', 'no result')}")
             status = box["result"][0]
+            self.tally[f"create HTTP {status}"] += 1
             if status != 0 and status not in ALLOWED_STATUS["create"]:      # 0 means the service was killed
                 self.fail(f"create {key[:6]} returned HTTP {status}: {box['result'][1]}")
 
@@ -224,3 +228,4 @@ def test_monkey(monkey_service):
         monkey.step(number)
     monkey.finish()
     print("\n".join(monkey.trace))
+    print("what happened:", dict(sorted(monkey.tally.items())))

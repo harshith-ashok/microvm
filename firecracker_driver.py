@@ -195,10 +195,18 @@ class FirecrackerDriver:
         raw = json.dumps(body).encode()
         request = (f"PUT {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n"
                    f"Content-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n").encode() + raw
-        try:
-            reader, writer = await asyncio.open_unix_connection(str(sock))
-        except OSError as exc:
-            raise DriverError(f"cannot reach the API socket for PUT {path}: {exc}") from exc
+        deadline = time.monotonic() + self._socket_wait
+        while True:
+            try:
+                reader, writer = await asyncio.open_unix_connection(str(sock))
+                break
+            except ConnectionRefusedError as exc:
+                # The file exists after bind(). It accepts connections only after listen(). Wait for it.
+                if time.monotonic() > deadline:
+                    raise DriverError(f"cannot reach the API socket for PUT {path}: {exc}") from exc
+                await asyncio.sleep(0.005)
+            except OSError as exc:
+                raise DriverError(f"cannot reach the API socket for PUT {path}: {exc}") from exc
         try:
             writer.write(request)
             await writer.drain()
