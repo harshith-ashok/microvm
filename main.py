@@ -254,6 +254,9 @@ async def reconcile_loop(stop: asyncio.Event) -> None:
 @asynccontextmanager
 async def lifespan(_app):
     await recover()
+    prepare = getattr(driver, "prepare", None)
+    if prepare:
+        await prepare()                                  # build or load the snapshots before the first request
     stop = asyncio.Event()
     reconciler = asyncio.create_task(reconcile_loop(stop)) if RECONCILE_INTERVAL > 0 else None
     try:
@@ -270,6 +273,11 @@ app = FastAPI(lifespan=lifespan)
 
 @app.post("/vms")
 async def create_vm(body: CreateVM, idempotency_key: str | None = Header(default=None)):
+    # Too many restores wait. Refuse before the insert, so the key does not keep a failure that is only a delay.
+    overloaded = getattr(driver, "overloaded", None)
+    if overloaded and overloaded():
+        return JSONResponse({"detail": "too many VMs are starting. Retry later."}, status_code=503,
+                            headers={"Retry-After": "1"})
     vm = {
         "id": uuid.uuid4().hex[:12],
         "vcpus": body.vcpus,
