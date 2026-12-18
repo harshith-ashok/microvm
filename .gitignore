@@ -13,3 +13,6 @@ release-*/
 .DS_Store
 .gitignoreguest/.cache/
 guest/.cache/
+logs/*.log
+!boot.log
+!boot.old.log
