@@ -197,9 +197,12 @@ Read from the environment of the shell that starts uvicorn. They live in `env.sh
 | `MICROVM_READY_MARKER` | `login:` | console text meaning the guest is up |
 | `MICROVM_READY_TIMEOUT` | `10` | seconds to wait for the marker |
 | `MICROVM_WAIT_FOR` | `console` | `started` returns as soon as `InstanceStart` is accepted |
-| `MICROVM_DISK` | `copy` | `cp` uses a sparse `cp` |
+| `MICROVM_DISK` | `copy` | `cp` uses a sparse `cp`. Use it with snapshots: the copy of every VM and of the base disk then takes far less space |
 | `MICROVM_KEEP_LOGS` | `0` | `1` keeps each VM's console in `<workdir>/<id>.log` |
 | `MICROVM_VSOCK` | `0` | `1` adds a vsock device to every VM. Needed for `exec`, with an image built by `guest/build.sh` |
+| `MICROVM_SNAPSHOT_SIZES` | empty | sizes that start from a snapshot, as `<vcpus>x<mem_mib>`, for example `1x128`. Empty means every VM boots cold. Needs `MICROVM_VSOCK=1` and the agent image |
+| `MICROVM_RESTORE_CONCURRENCY` | `3` | restores that run at the same time. The others wait |
+| `MICROVM_RESTORE_QUEUE` | `32` | restores allowed to wait. Beyond that `POST /vms` returns 503 with `Retry-After: 1` |
 | `BOOT_TIMEOUT` | `5` | service-side limit in seconds. Must be above the ready timeout |
 | `MAX_LIVE` | `100` | VMs allowed at once |
 | `RECONCILE_INTERVAL` | `5` | seconds between reconciler passes. `0` turns it off |
@@ -306,10 +309,12 @@ If `boot_ms` is around 50 and there is no `boot phases` note, the service is run
 ## 6. Testing
 
 ```bash
-uv run pytest                                # 81 tests without KVM in about 10 seconds. With `/dev/kvm` and the agent image settings, 8 more run against real VMs
+uv run pytest                                # 83 tests without KVM in about 10 seconds. With `/dev/kvm` and the agent image settings, the real-VM tests run too
 MILLION_N=20000 uv run pytest -m slow -s     # rehearsal
 uv run pytest -m slow -s                     # one million VM lifecycles
 ```
+
+**Continuous integration.** `.github/workflows/ci.yml` runs `uv run pytest` on every push to `main` and on every pull request, on an x64 and an Arm runner. The runners have no agent image and no `RUN_CHAOS`, so the real-VM tests, the chaos tests and the monkey skip themselves. The VM tests run on the Ubuntu VM before a merge.
 
 | file | covers |
 | --- | --- |
@@ -318,6 +323,7 @@ uv run pytest -m slow -s                     # one million VM lifecycles
 | `test_lifecycle.py` | delete (idempotent, concurrent, mid-boot, racing the end of a boot), capacity under a race, shutdown, recovery |
 | `test_firecracker.py` | the real driver against the fake binary: a failure at each request, missing kernel or binary, early exit, missing socket, silent guest, cancelled boot, orphans with and without a pid file, recycled pid, console text arriving one character at a time, then POST, GET and DELETE through the service with a real process behind it |
 | `test_exec.py` | the endpoint's rules (404, 409, 422, 502) against the fake driver, then **real microVMs** (skipped without `/dev/kvm` and the agent image settings): output and exit codes, that it is the guest and not the host, a timeout killing the whole process group, the 1 MiB cap, parallel commands, two VMs not sharing a disk, files removed on stop, and a full POST, exec, DELETE through the service |
+| `test_restore.py` | start from a snapshot, against real VMs: speed, isolation, parallel restores, cleanup, one build. The 503 rule runs without a VM |
 | `test_chaos.py` | faults from outside, against real VMs (run with `RUN_CHAOS=1` and the 128 MB agent image): the service killed with `kill -9` mid-boot and restarted, Firecracker killed during boot, a full disk during the copy, Firecracker killed while running, a healthy VM left alone, a stray process killed. Each test checks the host for leaks afterwards |
 | `test_million.py` | one million create-and-delete cycles |
 
@@ -431,7 +437,7 @@ All 10 restores were under 500 ms in every run (slowest 387 ms). A normal boot o
 
 Total restore time is already under the 500 ms goal, so a fix is an optimisation, not a requirement.
 
-**Not in the service yet.** The benchmark restores one VM at a time from fixed file paths. The service still boots cold. Before it can restore:
+**Not in the service yet (now in 7.7).** The benchmark restores one VM at a time from fixed file paths. The service still boots cold. Before it can restore:
 
 - each VM needs its own disk file and vsock socket path (the snapshot remembers the paths it was made with)
 - a snapshot fixes the vcpus and memory, so there is one snapshot per size and other sizes still boot cold
@@ -480,6 +486,38 @@ What remains is a shared resource in the nested virtualization layer (the benchm
 - The disk copy grows too, from 17 ms to 400 ms at 16 clones. Copy-on-write disks are the next step.
 - Keep the numbers in this section as "this machine". Real hardware may give a different limit.
 
+### 7.7 Restore in the service
+With `MICROVM_SNAPSHOT_SIZES=1x128` the driver starts a VM of that size from a snapshot. Any other size boots cold, as before.
+
+- **Build.** At startup the driver boots one VM, waits for its agent, pauses it and saves its state, memory and disk to `<workdir>/snapshots/<key>/`. The `ready` file is written last. A folder without it is a build that did not finish, and the driver builds it again.
+- **Key.** The folder name is a hash of the Firecracker version, the kernel and image (path, size, modification time), the boot arguments, the ready marker and the size. If one changes, the driver builds a new snapshot. Old folders stay on disk.
+- **Restore.** Phases: `queue`, `copy_disk`, `spawn`, `socket`, `restore`, `guest_ready`. The driver loads the snapshot with the VM paused, points the drive at the VM's own disk copy, then resumes it. The VM is ready when its agent answers a command, because a restored VM prints nothing at the console.
+- **Limit on parallel restores.** 7.6 shows that a burst of restores is slower per VM than the same restores one after the other. `MICROVM_RESTORE_CONCURRENCY` restores run and the others wait in `queue`. `boot_ms` includes that wait.
+- **Overload.** When `MICROVM_RESTORE_QUEUE` restores already wait, `POST /vms` returns 503 with `Retry-After: 1`. The service does this before it stores the request, so the key stays free.
+- **Failure.** If the build fails, the driver logs the reason and boots that size cold. A restore that fails is a failed boot like any other: the key replays the failure.
+- **Memory file.** The driver reads it once at startup to keep it in the page cache (7.5).
+
+Not done yet: a copy-on-write disk (the disk copy still takes 24 ms for the agent image), a pool of VMs restored in advance, and more than one snapshot per size. A crash of the service during a build can leave the build's Firecracker process running. The reconciler does not look in the snapshot folder.
+
+**Disk and memory limit the VM count, not only boot time.** Every restored VM has its own disk file, and its memory grows as the guest touches pages. The files below count against the disk. On a RAM disk such as the 2.2 GB `/tmp` here they count against RAM too.
+
+| Resource | One VM (128 MiB, agent image) | 100 VMs |
+|---|---|---|
+| disk, full copy (`MICROVM_DISK=copy`) | 128 MB | 12.8 GB |
+| disk, sparse copy (`MICROVM_DISK=cp`) | a few MB to tens of MB | much less |
+| disk, copy-on-write (not built yet) | only the blocks the VM writes | very little |
+| memory | grows with use, up to 128 MiB | up to 12.8 GB |
+| snapshot, once | 128 MiB memory file, 128 MB base disk | same |
+
+Found while running `test_restore.py`: eight runs left test folders in `/tmp`, each with a snapshot (about 256 MB), and then `Disk quota exceeded` stopped the copies. What follows from it:
+
+- put `MICROVM_WORKDIR` on a real disk, and run the tests with `--basetemp=$HOME/pt`
+- use `MICROVM_DISK=cp` with snapshots until copy-on-write disks exist. The snapshot build uses the same setting
+- set `MAX_LIVE` from the free disk and RAM of the host. It is only a count today (see the limits)
+- `tests/test_restore.py` uses the sparse copy and starts at most six VMs at once, so a small disk still passes
+
+Tests: `tests/test_restore.py` (real VMs). It checks the median start time under 500 ms, isolation between restored VMs, six restores at once, cleanup after `stop`, and that the snapshot is built once.
+
 ---
 
 ## 8. Troubleshooting
@@ -512,8 +550,8 @@ Purge everything: stop the service, kill leftover `firecracker` processes, delet
 - `DELETE` on a `failed` VM does not retry its cleanup. The reconciler retries it at the next pass
 - every worker would run the reconciler. This is safe (compare-and-set) but wasteful. A leader lease fixes it
 - a reconciler pass scans `/proc` once, so it grows with the number of processes on the host
-- `MAX_LIVE` is a count. It does not check the host's memory or CPU
+- `MAX_LIVE` is a count. It does not check the host's memory, CPU or free disk. 100 VMs with full disk copies need about 12.8 GB of disk (7.7)
 - boot is about 1 s on the nested setup, of which the kernel is about 600 ms
-- snapshot restore is only a benchmark (7.5). The service still boots cold, so `POST /vms` takes 1 to 2 s, not under 500 ms
+- a restore needs `MICROVM_SNAPSHOT_SIZES` (7.7) and covers only the sizes listed there. Other sizes boot cold, so `POST /vms` takes 1 to 2 s for them
 - real VMs have been run one at a time, not 100 at once
 - no metrics endpoint or dashboard: boot phases exist only in each VM's history
