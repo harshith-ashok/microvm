@@ -21,3 +21,14 @@
 | snapshot restore: agent image | 10/10 | 23.7 | 4.0 | 334.5 | 329-342 | 364.4 | cold cache; load 9.4, first_exec 325.0 | snapshot_restore-20261218-115152.log |
 | snapshot restore: agent image | 10/10 | 23.9 | 3.5 | 325.5 | 319-337 | 354.4 | cold cache; load 9.7, first_exec 315.7 | snapshot_restore-20261218-115356.log |
 | snapshot restore: agent image | 10/10 | 24.4 | 3.5 | 307.7 | 304-319 | 335.4 | cold cache; load 9.4, first_exec 298.3 | snapshot_restore-20261218-115540.log |
+| parallel clones: burst of 1 | 1/1 | 16.2 | 1.9 | 307.5 | 308-308 | 325.6 | wall 326 ms; patch_drive_after_load | parallel_clones-20261218-151621.log |
+| parallel clones: burst of 4 | 4/4 | 184.9 | 5.5 | 1136.8 | 1122-1164 | 1323.5 | wall 1357 ms; patch_drive_after_load | parallel_clones-20261218-151621.log |
+| parallel clones: burst of 8 | 8/8 | 212.0 | 5.5 | 2329.6 | 2071-2624 | 2527.7 | wall 2904 ms; patch_drive_after_load | parallel_clones-20261218-151621.log |
+| parallel clones: burst of 16 | 16/16 | 497.5 | 25.4 | 7619.0 | 5755-8116 | 8199.4 | wall 8460 ms; patch_drive_after_load | parallel_clones-20261218-151621.log |
+| parallel clones: burst of 1 | 1/1 | 16.6 | 1.8 | 339.8 | 340-340 | 358.2 | wall 358 ms; patch_drive_after_load | parallel_clones-20261218-151821.log |
+| parallel clones: burst of 4 | 4/4 | 175.5 | 3.5 | 1117.2 | 1078-1141 | 1298.4 | wall 1325 ms; patch_drive_after_load | parallel_clones-20261218-151821.log |
+| parallel clones: burst of 8 | 8/8 | 161.8 | 6.1 | 2291.7 | 1987-2608 | 2451.6 | wall 2834 ms; patch_drive_after_load | parallel_clones-20261218-151821.log |
+| parallel clones: burst of 16 | 16/16 | 396.0 | 10.5 | 7271.6 | 5243-7918 | 7743.7 | wall 8329 ms; patch_drive_after_load | parallel_clones-20261218-151821.log |
+| parallel clones: burst of 1 | 1/1 | 76.6 | 2.1 | 328.1 | 328-328 | 406.8 | wall 407 ms; patch_drive_after_load; private memory file | parallel_clones-20261218-152012.log |
+| parallel clones: burst of 4 | 4/4 | 293.2 | 6.6 | 1093.3 | 1079-1119 | 1395.5 | wall 1412 ms; patch_drive_after_load; private memory file | parallel_clones-20261218-152012.log |
+| parallel clones: burst of 8 | 8/8 | 744.6 | 5.4 | 2164.7 | 1199-2485 | 2999.6 | wall 3323 ms; patch_drive_after_load; private memory file | parallel_clones-20261218-152012.log |

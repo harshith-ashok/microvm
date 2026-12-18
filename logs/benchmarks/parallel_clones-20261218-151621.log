@@ -1,0 +1,23 @@
+experiment : parallel_clones
+label      : parallel clones
+hypothesis : One snapshot can start many VMs at once if each gets its own disk file and vsock path. The test finds out how to give them those paths, whether the VMs stay isolated, and what a burst costs.
+started    : 2026-12-18T15:16:21
+firecracker: /home/harshith/firecracker
+rootfs     : /home/harshith/agent.ext4 (128 MB)
+vcpus/mem  : 1 / 128 MiB, burst sizes [1, 4, 8, 16], cpus on this machine: 6
+
+strategy drive_overrides_on_load: failed: RuntimeError: PUT /snapshot/load returned 400: {"fault_message":"An error occurred when deserializing the json body of a request: unknown field `drive_overrides`, expected one of `snapshot_path`, `mem_file_path`, `mem_backend`, `enable_diff_snapshots`, `track_dirty_pages`, `resume_vm`, `network_overrides`, `vsock_override`, `clock_realtime`, `huge_pages` at line 1 column 345."}
+strategy patch_drive_after_load: works (322 ms)
+using      : patch_drive_after_load
+
+isolation: PASS  clone a can write and read its file
+isolation: PASS  clone b does not see the file
+isolation: PASS  the shared base disk did not change
+
+burst of   1: ok 1/1 | wall     326 ms | per clone median 325.6 max 326 ms
+burst of   4: ok 4/4 | wall    1357 ms | per clone median 1323.5 max 1356 ms
+burst of   8: ok 8/8 | wall    2904 ms | per clone median 2527.7 max 2902 ms
+burst of  16: ok 16/16 | wall    8460 ms | per clone median 8199.4 max 8457 ms
+
+log     : /home/harshith/microvm/logs/benchmarks/parallel_clones-20261218-151621.log
+summary : /home/harshith/microvm/logs/benchmarks/summary.md

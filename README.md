@@ -438,6 +438,48 @@ Total restore time is already under the 500 ms goal, so a fix is an optimisation
 - the memory file must stay in the page cache, or the first restore after idle takes about 550 ms
 - the snapshot must be rebuilt when the image or the Firecracker binary changes
 
+### 7.6 Parallel clones
+
+The scale version needs many VMs at once. A snapshot remembers one disk path and one vsock path, so two restores from it would share both. `benchmarks/parallel_clones.py` tests how to give each clone its own, whether the clones stay isolated, and what a burst of restores costs.
+
+**How a clone gets its own disk and vsock.** Firecracker 1.18.0 accepts `vsock_override` in `PUT /snapshot/load`. It rejects `drive_overrides`, although one guide mentions it: the error message lists the accepted fields. What works:
+
+1. Copy the base disk to a file for the clone.
+2. Start a new Firecracker process. Load the snapshot with `resume_vm: false` and `vsock_override` set to the clone's socket path. The snapshot's original disk path must exist at this moment.
+3. Swap the disk with `PATCH /drives/rootfs` and `path_on_host`.
+4. Resume with `PATCH /vm` and `{"state": "Resumed"}`.
+
+**Isolation passes.** One clone wrote a file and read it back. A second clone from the same snapshot did not see the file. The checksum of the shared base disk did not change.
+
+**Results.** Median, in milliseconds, 6 CPUs, 1 vcpu and 128 MiB per clone. "Ready" is `snapshot/load` plus the first answer from the agent.
+
+| clones at once | wall time | copy_disk | ready | clones per second |
+| --- | --- | --- | --- | --- |
+| 1 | 358 | 17 | 340 | 2.8 |
+| 4 | 1,325 | 176 | 1,117 | 3.0 |
+| 8 | 2,834 | 162 | 2,292 | 2.8 |
+| 16 | 8,329 | 396 | 7,272 | 1.9 |
+
+Four clones at once do not take 340 ms each. They take about 3 times as long, so the work is close to serial. Throughput stays at about 3 clones per second up to 8 clones, then falls at 16.
+
+**What was ruled out.**
+
+| suspect | test | result |
+| --- | --- | --- |
+| the disk | `vmstat` during the bursts; the copy phase | `wa` stays at 0. The copy is 5% of the time at 16 clones |
+| one memory file shared by all clones | each clone gets its own copy (`--private-memory`) | no change: ready 1,093 ms at 4 clones and 2,165 ms at 8, against 1,117 and 2,292 |
+| too few CPUs | `vmstat` | at 8 and 16 clones the CPUs are full (idle 0, guest time 80 to 91%). At 4 clones they appear about half idle, and the clones are still 3 times slower |
+
+What remains is a shared resource in the nested virtualization layer (the benchmark runs Firecracker inside a UTM virtual machine on an M3). This is by elimination. It is not proven. To prove it, run the same burst on a host without nested virtualization.
+
+**What it means for the service.**
+
+- Bound the number of concurrent restores, and queue the rest. A request that waits for a slot costs less than every request slowing down together: 16 at once gave 8 s each.
+- Keep a warm pool of restored VMs, refilled at the sustainable rate of about 3 per second on this machine.
+- Do not copy the memory file for each VM. It costs 745 ms of copying at 8 clones and gains nothing.
+- The disk copy grows too, from 17 ms to 400 ms at 16 clones. Copy-on-write disks are the next step.
+- Keep the numbers in this section as "this machine". Real hardware may give a different limit.
+
 ---
 
 ## 8. Troubleshooting
