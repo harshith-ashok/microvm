@@ -23,6 +23,7 @@ import urllib.request
 import uuid
 
 import pytest
+from load_helpers import ALLOWED_STEPS
 from test_chaos import (Service, _chaos_possible, _image_is_small, firecracker_processes, host_problems,
                         in_thread, wait_until)
 
@@ -35,16 +36,17 @@ pytestmark = [
 MAX_LIVE = 5                                    # small, so that the capacity limit is reached
 OCCUPYING = ("pending", "starting", "running", "stopping")
 
-# The states a VM may move to. The history of every VM must follow these steps.
-ALLOWED_STEPS = {
-    "pending": {"starting", "stopping", "failed"},
-    "starting": {"running", "stopping", "failed"},
-    "running": {"stopping", "failed"},
-    "stopping": {"stopped", "failed"},
-}
-
 # The status codes each action may return. Any other code is a bug. 500 is never allowed.
 ALLOWED_STATUS = {"create": {201, 502, 503}, "replay": {200, 502}, "delete": {200}, "exec": {200, 409, 502}}
+
+
+def label(text: str) -> str:
+    # The name that the tally uses for a step.
+    if text.startswith("kill the service"):
+        return "kill service"
+    if text.startswith("kill microVM"):
+        return "kill microVM"
+    return text.split()[0]
 
 
 class Monkey:
@@ -61,7 +63,7 @@ class Monkey:
 
     def note(self, text: str) -> None:
         self.trace.append(text)
-        self.tally[text.split()[0] if not text.startswith("kill") else " ".join(text.split()[:2])] += 1
+        self.tally[label(text)] += 1
 
     def fail(self, text: str) -> None:
         # Stop the test. Show the seed and the last steps.
@@ -198,12 +200,47 @@ class Monkey:
         for vm in self.all_vms():
             self.call("delete", "DELETE", f"/vms/{vm['id']}")
         wait_until(lambda: not firecracker_processes(self.service.work), 30, "no microVM process remains")
-        leftovers = sorted(path.name for path in self.service.work.iterdir())
+        leftovers = sorted(path.name for path in self.service.work.iterdir() if path.name != "snapshots")
         if leftovers:
             self.fail(f"files remain in the work folder: {leftovers}")
         counts = self.call("", "GET", "/stats")[1]
         if any(counts[state] for state in OCCUPYING):
             self.fail(f"VMs still hold slots: {counts}")
+
+        # Billing. A VM that ran has one charge. A VM that never ran has none.
+        vms = self.all_vms()
+        status, data = self.call("", "GET", "/charges?limit=1000")
+        if status != 200:
+            self.fail(f"GET /charges returned {status}")
+        charged = [charge["vm_id"] for charge in data["charges"]]
+        if len(charged) != len(set(charged)):
+            self.fail(f"a VM has more than one charge: {sorted(charged)}")
+        for vm in vms:
+            ran = any(entry["state"] == "running" for entry in vm["history"])
+            if ran != (vm["id"] in charged):
+                self.fail(f"VM {vm['id']} ran={ran} but charged={vm['id'] in charged}. "
+                          f"History: {[e['state'] for e in vm['history']]}")
+        if set(charged) - {vm["id"] for vm in vms}:
+            self.fail("a charge belongs to a VM that does not exist")
+        summary = self.call("", "GET", "/charges/summary")[1]
+        if summary["total_micros"] != sum(charge["amount_micros"] for charge in data["charges"]):
+            self.fail(f"the summary {summary} does not match the charges")
+
+        # Events. The events of a VM name the same states as its history. A failure always has a kind.
+        for vm in vms:
+            status, data = self.call("", "GET", f"/events?vm_id={vm['id']}&limit=1000")
+            if status != 200:
+                self.fail(f"GET /events returned {status}")
+            from_events = [event["to_state"] for event in data["events"]]
+            from_history = [entry["state"] for entry in vm["history"]]
+            if from_events != from_history:
+                self.fail(f"VM {vm['id']}: events {from_events} differ from history {from_history}")
+            for event in data["events"]:
+                if event["to_state"] == "failed" and not event["kind"]:
+                    self.fail(f"VM {vm['id']} failed without a kind: {event}")
+        failures = self.call("", "GET", "/dashboard/data")[1]["failures"]["all_time"]
+        if sum(failures.values()) != sum(1 for vm in vms if vm["state"] == "failed"):
+            self.fail(f"the dashboard counts {failures}, the VMs say otherwise")
 
 
 @pytest.fixture

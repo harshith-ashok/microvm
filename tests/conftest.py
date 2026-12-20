@@ -11,8 +11,7 @@ from dataclasses import dataclass
 
 import pytest
 
-# importing main must not create a file
-os.environ.setdefault("MICROVM_DB", ":memory:")
+os.environ.setdefault("MICROVM_DB", ":memory:")  # importing main must not create a file
 
 import main  # noqa: E402
 from store import Store  # noqa: E402
@@ -27,6 +26,10 @@ class Response:
     def json(self):
         return json.loads(self._body)
 
+    @property
+    def text(self) -> str:
+        return self._body.decode()
+
 
 class ASGIClient:
     def __init__(self, app) -> None:
@@ -35,8 +38,7 @@ class ASGIClient:
     async def request(self, method: str, url: str, body=None, key: str | None = None) -> Response:
         path, _, query = url.partition("?")
         payload = b"" if body is None else json.dumps(body).encode()
-        headers = [(b"content-type", b"application/json"),
-                   (b"content-length", str(len(payload)).encode())]
+        headers = [(b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode())]
         if key is not None:
             headers.append((b"idempotency-key", key.encode()))
         scope = {
@@ -59,8 +61,7 @@ class ASGIClient:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = message["status"]
-                resp_headers.update({k.decode(): v.decode()
-                                    for k, v in message.get("headers", [])})
+                resp_headers.update({k.decode(): v.decode() for k, v in message.get("headers", [])})
             elif message["type"] == "http.response.body":
                 chunks.append(message.get("body", b""))
                 if not message.get("more_body"):
@@ -103,7 +104,6 @@ def env(monkeypatch, tmp_path) -> Env:
     monkeypatch.setattr(main, "driver", driver)
     monkeypatch.setattr(main, "BOOTS", {})
     monkeypatch.setattr(main, "BOOT_TIMEOUT", 2.0)
-    # capacity tests lower this
-    monkeypatch.setattr(main, "MAX_LIVE", 10_000)
+    monkeypatch.setattr(main, "MAX_LIVE", 10_000)      # capacity tests lower this
     monkeypatch.setattr(main, "STOPS", {})
     return Env(client=ASGIClient(main.app), store=store, driver=driver, db_path=db_path)

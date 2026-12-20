@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import logging
 import os
 import random
@@ -8,9 +9,11 @@ from contextlib import asynccontextmanager
 from enum import Enum
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+import metrics
+from dashboard import PAGE
 from store import InsertResult, Store
 
 
@@ -86,6 +89,7 @@ BOOT_TIMEOUT = float(os.environ.get("BOOT_TIMEOUT", "5"))   # seconds
 MAX_LIVE = int(os.environ.get("MAX_LIVE", "100"))           # VMs allowed to exist at once
 RECONCILE_INTERVAL = float(os.environ.get("RECONCILE_INTERVAL", "5"))   # seconds between passes. 0 turns it off.
 log = logging.getLogger("microvm")
+COUNTERS: collections.Counter = collections.Counter()   # refused requests and reconciler repairs, since the start
 BOOTS: dict[str, asyncio.Task] = {}       # VMs booting right now
 STOPS: dict[str, asyncio.Task] = {}       # VMs being stopped right now
 
@@ -133,18 +137,18 @@ async def boot_vm(vm_id: str) -> None:
         phases = await asyncio.wait_for(driver.boot(vm_id, spec["vcpus"], spec["mem_mib"]), BOOT_TIMEOUT)
     except Exception as exc:
         if isinstance(exc, asyncio.TimeoutError):
-            reason = f"boot timed out after {BOOT_TIMEOUT}s"
+            reason, kind = f"boot timed out after {BOOT_TIMEOUT}s", "boot_timeout"
         else:
-            reason = f"{type(exc).__name__}: {exc}"
+            reason, kind = f"{type(exc).__name__}: {exc}", "boot_failed"
         cleanup_error = await cleanup(vm_id)             # remove the half-built VM
         if cleanup_error:
             reason += f" (cleanup also failed: {cleanup_error})"
-        store.transition(vm_id, {State.STARTING}, State.FAILED, error=reason, note=reason)
+        store.transition(vm_id, {State.STARTING}, State.FAILED, error=reason, note=reason, kind=kind)
         return
     boot_ms = round((time.perf_counter() - started) * 1000, 1)
     # False here means a delete got in first. stop_vm owns the cleanup in that case.
     note = f"boot phases (ms): {phases}" if phases else None   # the real driver reports where the time went
-    store.transition(vm_id, {State.STARTING}, State.RUNNING, boot_ms=boot_ms, note=note)
+    store.transition(vm_id, {State.STARTING}, State.RUNNING, boot_ms=boot_ms, note=note, phases=phases)
 
 
 async def stop_vm(vm_id: str) -> None:
@@ -156,7 +160,7 @@ async def stop_vm(vm_id: str) -> None:
     error = await cleanup(vm_id)
     if error:
         reason = f"stop failed: {error}"
-        store.transition(vm_id, {State.STOPPING}, State.FAILED, error=reason, note=reason)
+        store.transition(vm_id, {State.STOPPING}, State.FAILED, error=reason, note=reason, kind="stop_failed")
     else:
         store.transition(vm_id, {State.STOPPING}, State.STOPPED)
 
@@ -197,7 +201,7 @@ async def recover() -> int:
             reason = "orphaned by service restart"
             if error:
                 reason += f" (cleanup also failed: {error})"
-            store.transition(vm["id"], {before}, State.FAILED, error=reason, note=reason)
+            store.transition(vm["id"], {before}, State.FAILED, error=reason, note=reason, kind="orphaned_by_restart")
         settled += 1
     return settled
 
@@ -220,9 +224,10 @@ async def reconcile_once() -> dict[str, list[str]]:
                 continue
             reason = "microVM process died (found by the reconciler)"
             # Compare-and-set. If a delete got there first, this does nothing.
-            if store.transition(vm_id, {State.RUNNING}, State.FAILED, error=reason, note=reason):
+            if store.transition(vm_id, {State.RUNNING}, State.FAILED, error=reason, note=reason, kind="process_died"):
                 await cleanup(vm_id)         # if this fails, the stray step below tries again
                 fixed["dead"].append(vm_id)
+                COUNTERS["reconciler_dead"] += 1
 
     on_host = await driver.known_ids()
     if on_host:
@@ -230,6 +235,7 @@ async def reconcile_once() -> dict[str, list[str]]:
         for vm_id in sorted(on_host - wanted):
             await cleanup(vm_id)
             fixed["stray"].append(vm_id)
+            COUNTERS["reconciler_stray"] += 1
     return fixed
 
 
@@ -276,6 +282,7 @@ async def create_vm(body: CreateVM, idempotency_key: str | None = Header(default
     # Too many restores wait. Refuse before the insert, so the key does not keep a failure that is only a delay.
     overloaded = getattr(driver, "overloaded", None)
     if overloaded and overloaded():
+        COUNTERS["refused_overloaded"] += 1
         return JSONResponse({"detail": "too many VMs are starting. Retry later."}, status_code=503,
                             headers={"Retry-After": "1"})
     vm = {
@@ -291,6 +298,7 @@ async def create_vm(body: CreateVM, idempotency_key: str | None = Header(default
     result = store.insert(vm, MAX_LIVE)
 
     if result is InsertResult.FULL:
+        COUNTERS["refused_capacity"] += 1
         return JSONResponse({"detail": f"at capacity ({MAX_LIVE} VMs)"}, status_code=503,
                             headers={"Retry-After": "1"})
 
@@ -335,6 +343,51 @@ async def exec_vm(vm_id: str, body: ExecRequest):
 async def list_vms(limit: int = 100, after: int = 0):
     vms, next_after = store.list(limit=max(1, min(limit, 1000)), after=max(0, after))
     return {"vms": vms, "next": next_after}
+
+
+@app.get("/events")
+async def list_events(limit: int = 100, after: int = 0, vm_id: str | None = None, to_state: str | None = None,
+                      kind: str | None = None):
+    events, next_after = store.list_events(limit=max(1, min(limit, 1000)), after=max(0, after),
+                                           vm_id=vm_id, to_state=to_state, kind=kind)
+    return {"events": events, "next": next_after}
+
+
+@app.get("/metrics")
+async def prometheus_metrics():
+    return PlainTextResponse(metrics.prometheus(store, driver, COUNTERS, MAX_LIVE),
+                             media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+@app.get("/dashboard/data")
+async def dashboard_data(window: float = 3600.0):
+    return metrics.dashboard_data(store, driver, COUNTERS, MAX_LIVE, window=max(1.0, window))
+
+
+@app.get("/dashboard")
+async def dashboard():
+    return HTMLResponse(PAGE)
+
+
+@app.get("/charges")
+async def list_charges(limit: int = 100, after: int = 0):
+    charges, next_after = store.list_charges(limit=max(1, min(limit, 1000)), after=max(0, after))
+    return {"charges": charges, "next": next_after}
+
+
+@app.get("/charges/summary")
+async def charges_summary():
+    return store.charge_summary()
+
+
+@app.get("/vms/{vm_id}/charge")
+async def get_charge(vm_id: str):
+    if store.get(vm_id) is None:
+        raise HTTPException(status_code=404, detail="vm not found")
+    charge = store.get_charge(vm_id)
+    if charge is None:
+        raise HTTPException(status_code=404, detail="no charge: the VM has not left the running state")
+    return charge
 
 
 @app.get("/stats")

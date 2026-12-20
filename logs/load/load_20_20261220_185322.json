@@ -1,0 +1,75 @@
+{
+  "vms": 20,
+  "phases": {
+    "start": 2.5,
+    "ramp": {
+      "seconds": 7.5,
+      "vms_per_second": 2.68,
+      "client_latency_p50": 4.15,
+      "client_latency_p99": 7.44,
+      "refused": {},
+      "boot_ms_p50": 4142.1,
+      "boot_ms_p99": 7438.3,
+      "phase_p50_ms": {
+        "queue": 3119.88,
+        "copy_disk": 48.37,
+        "spawn": 0.85,
+        "socket": 4.31,
+        "restore": 7.71,
+        "guest_ready": 957.69
+      }
+    },
+    "liveness": {
+      "p50_ms": 16548,
+      "p99_ms": 18911,
+      "max_ms": 18911
+    },
+    "probe": {
+      "one_at_a_time_ms": [
+        39,
+        45,
+        56,
+        54,
+        41
+      ],
+      "all_at_once_again": {
+        "p50_ms": 8826,
+        "max_ms": 9564
+      }
+    },
+    "flush": {
+      "p50_ms": 13606,
+      "p99_ms": 15212,
+      "max_ms": 15212,
+      "timed_out": 0,
+      "failed": 0
+    },
+    "churn": {
+      "refused": {}
+    },
+    "restart_seconds": 0.9,
+    "shutdown_seconds": 0.2
+  },
+  "host": {
+    "cpus": 6,
+    "mem_available_mib": 2971,
+    "load_average": [
+      0.1,
+      1.04,
+      0.84
+    ]
+  },
+  "failures_by_kind": {
+    "orphaned_by_restart": 26,
+    "process_died": 2
+  },
+  "unknown_outcomes_at_crash": 3,
+  "charges": {
+    "charged_vms": 29,
+    "billed_seconds": 1046,
+    "total_micros": 2384880
+  },
+  "audit": "clean",
+  "failed_in_phase": null,
+  "total_seconds": 81.1
+}

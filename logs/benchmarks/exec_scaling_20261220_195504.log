@@ -1,0 +1,6 @@
+the same command in N VMs at once ('echo hi > /root/x && cat /root/x'), 128 MiB, 6 host CPUs (2026-12-20 19:55)
+each cell: median / max time of one command in milliseconds
+
+kind        N        round 1        round 2        round 3
+restored   20   34485 /35383    7870 / 9116    5937 / 7269
+cold       20   27599 /29555    8649 /10165    7623 / 9436

@@ -84,6 +84,8 @@ def host_problems(workdir: Path, db: Path, running_must_be_alive: bool = True) -
             problems.append(f"process {processes[vm_id]} runs for {vm_id}, state is {states.get(vm_id)}")
     for path in workdir.iterdir() if workdir.exists() else []:
         vm_id = path.name.split(".")[0]
+        if path.name == "snapshots":                     # the saved snapshots belong to the driver, not to a VM
+            continue
         if vm_id not in states:
             problems.append(f"file {path.name} belongs to no VM")
         elif states[vm_id] in FINISHED:
@@ -111,12 +113,14 @@ def wait_until(check, seconds: float, what: str):
 class Service:
     # The real service in its own process, with its own database and work folder.
 
-    def __init__(self, tmp_path: Path, file_size_limit: int | None = None, max_live: int = 100) -> None:
+    def __init__(self, tmp_path: Path, file_size_limit: int | None = None, max_live: int = 100,
+                 extra_env: dict | None = None) -> None:
         self.work = tmp_path / "work"
         self.db = tmp_path / "chaos.db"
         self.log = tmp_path / "service.log"
         self.file_size_limit = file_size_limit
         self.max_live = max_live
+        self.extra_env = extra_env or {}                 # settings that one test adds, for example snapshots
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
@@ -131,6 +135,7 @@ class Service:
                    MICROVM_KEEP_LOGS="0", MICROVM_VSOCK="1", RECONCILE_INTERVAL="1",
                    MICROVM_BOOT_ARGS=os.environ.get("MICROVM_BOOT_ARGS", "console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init"),
                    MICROVM_READY_MARKER=os.environ.get("MICROVM_READY_MARKER", "microvm-ready"))
+        env.update(self.extra_env)
 
         def limit_file_size():
             if self.file_size_limit:

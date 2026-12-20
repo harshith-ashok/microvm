@@ -1,0 +1,6 @@
+idle CPU of 3 VMs, 128 MiB, 10 s each, 6 host CPUs (2026-12-20 19:28)
+100% means one full core. The numbers are per VM.
+
+restored, idle                   each [2, 2, 3]%  median 2%  (guest 2%)  host idle 98%
+restored, after one command      each [2, 3, 3]%  median 3%  (guest 2%)  host idle 97%
+cold booted, idle (control)      each [2, 2, 2]%  median 2%  (guest 2%)  host idle 98%

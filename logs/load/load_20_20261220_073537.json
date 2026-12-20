@@ -1,0 +1,25 @@
+{
+  "vms": 20,
+  "phases": {
+    "start": 2.5,
+    "ramp": {
+      "seconds": 6.4,
+      "vms_per_second": 3.11,
+      "client_latency_p50": 3.49,
+      "client_latency_p99": 6.4,
+      "refused": {},
+      "boot_ms_p50": 3487.7,
+      "boot_ms_p99": 6400.4,
+      "phase_p50_ms": {
+        "queue": 2592.2,
+        "copy_disk": 42.53,
+        "spawn": 0.66,
+        "socket": 4.78,
+        "restore": 6.49,
+        "guest_ready": 834.02
+      }
+    }
+  },
+  "failed_in_phase": "liveness",
+  "total_seconds": 25.8
+}

@@ -30,6 +30,8 @@ log = logging.getLogger("microvm")
 READY_MARKER = "login:"
 AGENT_PORT = 5000                                      # the guest agent listens here (guest/agent.c)
 GUEST_CID = 3
+EXEC_CONNECT_TIMEOUT = 5.0                             # least wait for the guest to accept a connection, in seconds
+EXEC_REPLY_GRACE = 5.0                                 # wait for the answer: the command's timeout plus this
 EXEC_REPLY_LIMIT = 16 << 20                            # one JSON line: two 1 MiB streams, up to 6x bigger once escaped                                          # any value above 2 will do: one VM per socket
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")     # a vm id becomes part of a file name: keep it boring
 
@@ -85,6 +87,7 @@ class FirecrackerDriver:
         self._restore_slots = asyncio.Semaphore(restore_concurrency)
         self._restore_queue = restore_queue
         self._queued = 0                                       # restores that wait for a slot
+        self._restoring = 0                                    # restores that hold a slot
         self._handles: dict[str, Handle] = {}
         self._work.mkdir(parents=True, exist_ok=True)
 
@@ -304,6 +307,12 @@ class FirecrackerDriver:
                 log.warning("no snapshot for %d vcpus, %d MiB. These VMs boot from the kernel. Reason: %s",
                             vcpus, mem_mib, exc)
 
+    def stats(self) -> dict:
+        """What the dashboard shows about restores."""
+        return {"restore_queue_depth": self._queued, "restores_running": self._restoring,
+                "restore_queue_limit": self._restore_queue, "snapshot_sizes_ready": len(self._snapshots),
+                "snapshot_sizes_wanted": len(self._snapshot_sizes)}
+
     def overloaded(self) -> bool:
         """True when so many restores wait for a slot that the service must refuse new VMs."""
         return self._queued >= self._restore_queue
@@ -390,6 +399,7 @@ class FirecrackerDriver:
             await self._restore_slots.acquire()
         finally:
             self._queued -= 1
+        self._restoring += 1
         try:
             lap("queue")
             sock, disk = self._path(vm_id, "sock"), self._path(vm_id, "ext4")
@@ -411,6 +421,7 @@ class FirecrackerDriver:
             await self._wait_for_agent(vm_id, handle)
             lap("guest_ready")
         finally:
+            self._restoring -= 1
             self._restore_slots.release()
         return phases
 
@@ -499,18 +510,27 @@ class FirecrackerDriver:
         started = time.perf_counter()
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(str(path), limit=EXEC_REPLY_LIMIT), 5.0)
+                asyncio.open_unix_connection(str(path), limit=EXEC_REPLY_LIMIT), EXEC_CONNECT_TIMEOUT)
         except (OSError, asyncio.TimeoutError) as exc:
             raise DriverError(f"cannot reach the vsock socket: {exc!r}") from exc
         try:
             writer.write(f"CONNECT {AGENT_PORT}\n".encode())
             await writer.drain()
-            answer = await asyncio.wait_for(reader.readline(), 5.0)
+            # A VM that was just restored can be slow when many VMs start work at once. The caller's own
+            # timeout also sets how long we wait for the guest to accept. No command has been sent yet.
+            accept_limit = max(EXEC_CONNECT_TIMEOUT, timeout)
+            try:
+                answer = await asyncio.wait_for(reader.readline(), accept_limit)
+            except asyncio.TimeoutError:
+                raise DriverError(f"the guest did not accept the connection within {accept_limit:g}s") from None
             if not answer.startswith(b"OK"):
                 raise DriverError(f"the guest agent did not accept the connection: {answer!r}")
             writer.write(json.dumps({"cmd": cmd, "timeout": timeout}).encode() + b"\n")
             await writer.drain()
-            line = await asyncio.wait_for(reader.readline(), timeout + 5.0)
+            try:
+                line = await asyncio.wait_for(reader.readline(), timeout + EXEC_REPLY_GRACE)
+            except asyncio.TimeoutError:
+                raise DriverError(f"the guest gave no answer within {timeout + EXEC_REPLY_GRACE:g}s") from None
             if not line:
                 raise DriverError("the guest agent closed the connection without answering")
             result = json.loads(line)

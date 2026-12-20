@@ -426,3 +426,53 @@ async def test_put_waits_until_the_socket_listens(driver, tmp_path):
     later = asyncio.create_task(listen_later())
     await driver._put(path, "/machine-config", {}, None)
     (await later).close()
+
+
+async def vsock_guest(tmp_path, vm_id, accept_after=0.0, reply=True):
+    # A stand-in for the agent behind <id>.vsock. It accepts a connection after `accept_after` seconds.
+    # With reply=False it never sends the result.
+    async def serve(reader, writer):
+        await reader.readline()
+        await asyncio.sleep(accept_after)
+        writer.write(b"OK 1073741824\n")
+        await writer.drain()
+        await reader.readline()
+        if reply:
+            writer.write(json.dumps({"exit_code": 0, "stdout": "hi\n", "stderr": "", "timed_out": False}).encode() + b"\n")
+            await writer.drain()
+        else:
+            await asyncio.sleep(30)
+        writer.close()
+    return await asyncio.start_unix_server(serve, path=str(tmp_path / f"{vm_id}.vsock"))
+
+
+def exec_driver(tmp_path) -> FirecrackerDriver:
+    return FirecrackerDriver(binary="unused", kernel="unused", rootfs="unused", workdir=str(tmp_path), vsock=True)
+
+
+async def test_exec_waits_for_a_slow_guest_as_long_as_the_caller_allows(tmp_path, monkeypatch):
+    # The guest accepts after 0.4 s. The least wait is 0.1 s, but the caller allows 2 s. The command runs.
+    monkeypatch.setattr("firecracker_driver.EXEC_CONNECT_TIMEOUT", 0.1)
+    server = await vsock_guest(tmp_path, "slow", accept_after=0.4)
+    try:
+        assert (await exec_driver(tmp_path).exec("slow", "echo hi", timeout=2.0))["stdout"] == "hi\n"
+    finally:
+        server.close()
+
+
+async def test_exec_names_the_wait_that_ran_out(tmp_path, monkeypatch):
+    # The error says which wait failed: the accept, or the answer.
+    monkeypatch.setattr("firecracker_driver.EXEC_CONNECT_TIMEOUT", 0.1)
+    monkeypatch.setattr("firecracker_driver.EXEC_REPLY_GRACE", 0.1)
+    server = await vsock_guest(tmp_path, "late", accept_after=5.0)
+    try:
+        with pytest.raises(DriverError, match="did not accept the connection within 0.1s"):
+            await exec_driver(tmp_path).exec("late", "true", timeout=0.1)
+    finally:
+        server.close()
+    server = await vsock_guest(tmp_path, "mute", reply=False)
+    try:
+        with pytest.raises(DriverError, match="gave no answer within 0.2s"):
+            await exec_driver(tmp_path).exec("mute", "true", timeout=0.1)
+    finally:
+        server.close()

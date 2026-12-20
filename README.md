@@ -53,10 +53,11 @@ boot phases (ms): {'copy_disk': 10, 'spawn': 1, 'socket': 5, 'configure': 1, 'in
 ### 1.2 Repository
 
 ```
-main.py  store.py  firecracker_driver.py  fake_firecracker.py  env.sh
+main.py  store.py  metrics.py  dashboard.py  firecracker_driver.py  fake_firecracker.py  env.sh
 guest/        agent.py  init.sh  build.sh   the agent, the guest's /init, and the image builder
-tests/        conftest.py  test_service.py  test_failures.py  test_lifecycle.py
-              test_firecracker.py  test_exec.py  test_million.py
+tests/        conftest.py  test_service.py  test_failures.py  test_lifecycle.py  test_billing.py
+              test_events.py  test_firecracker.py  test_exec.py  test_restore.py  test_chaos.py
+              test_monkey.py  test_million.py
 benchmarks/   common.py  run_all.py  one file per experiment
 logs/benchmarks/          one log per run, plus summary.md
 ```
@@ -75,6 +76,13 @@ Git: edit only on the Mac. The Ubuntu VM only pulls, using a read-only deploy ke
 | `POST /vms/{id}/exec`, body `{"cmd": "...", "timeout": 10}` (timeout 0-60 s) | `200`, `{exit_code, stdout, stderr, timed_out, duration_ms}` | `404`, `409` VM is not `running`, `422` bad input, `502` the guest could not be reached |
 | `DELETE /vms/{id}` | `200`, the VM as `stopped` | `404` |
 | `GET /stats` | `200`, count per state | |
+| `GET /vms/{id}/charge` | `200`, the charge of a VM that has run | `404` unknown VM, or the VM has not left `running` yet or never ran |
+| `GET /events?limit=&after=&vm_id=&to_state=&kind=` | `200`, `{"events": [...], "next": N or null}` | |
+| `GET /metrics` | `200`, Prometheus text | |
+| `GET /dashboard` | `200`, the dashboard page (HTML) | |
+| `GET /dashboard/data?window=3600` | `200`, the numbers of the dashboard as JSON | |
+| `GET /charges?limit=&after=` | `200`, `{"charges": [...], "next": N or null}` | |
+| `GET /charges/summary` | `200`, `{charged_vms, billed_seconds, total_micros}` | |
 
 Behaviour:
 
@@ -113,6 +121,14 @@ UPDATE vms SET state = ?, history = json_insert(history, '$[#]', json(?)) WHERE 
 ```
 
 The database is the only truth: `POST` reads the final VM back from it, not from its own copy.
+
+**Double charges.** A VM that reached `running` has one row in `charges`, and the primary key is the VM id. The database refuses a second row, whatever the code does. The row is written in the same transaction as the move out of `running` (to `stopping` for a delete, to `failed` when the process died or the service restarted). Only one caller wins that compare-and-set, so only one caller writes the charge. If the write fails, the state change is rolled back too. A VM that never reached `running` has no charge: a failed boot, or a delete during the boot, is free.
+
+- billed seconds = seconds from the `running` entry of the history to the move out of `running`, rounded up, at least 1
+- amount = billed seconds x (vcpus x price per vCPU-second + mem_mib x price per MiB-second). The prices are whole numbers in millionths of a currency unit (`PRICE_VCPU_SECOND_MICROS`, `PRICE_MIB_SECOND_MICROS` in `store.py`, placeholders). Money is never a float
+- a service restart ends the `running` VMs it finds (3.4). They ran, so they are charged, with the reason `died`
+
+**Capacity.** The count of occupied VMs and the insert run in one `BEGIN IMMEDIATE` transaction, so two writers cannot both take the last slot, also with several workers on one database file.
 
 ### 3.2 Who waits for whom
 
@@ -153,7 +169,28 @@ The database says what should exist. The host says what does exist. A background
 
 The state change is a compare-and-set, so a `DELETE` at the same moment wins or loses cleanly. The pass reads the database before the host for the first check, and the host before the database for the second, so a VM that is being created is never taken for a stray. The work folder belongs to the driver: it removes `<id>.sock`, `.ext4`, `.pid` and `.vsock*` files that no active VM owns. It does not remove log files.
 
+### 3.4.2 Events, metrics and the dashboard
+
+Every change of state writes one row to `events` in the same transaction as the change (and the creation of a VM writes the first). If the event cannot be written, the state does not change. So the events of a VM always name the same states as its history, and the dashboard cannot disagree with the VMs.
+
+An event has the VM, the time, the old and the new state, a `note`, and for a boot the `boot_ms` and the `phases`. A change to `failed` always has a `kind`:
+
+| kind | meaning |
+| --- | --- |
+| `boot_failed` | the driver raised an error during the boot |
+| `boot_timeout` | the boot took longer than `BOOT_TIMEOUT` |
+| `process_died` | the reconciler found a running VM without its process |
+| `orphaned_by_restart` | the service restarted while the VM was not finished |
+| `stop_failed` | the cleanup failed while the VM was stopping |
+| `unknown` | a failure without a kind. This is a bug in the code that failed the VM |
+
+`/dashboard` shows, and refreshes every 2 seconds: the VMs by state, the slots in use, boot time p50, p95, p99 and max of the last 1000 boots with the same percentiles for each phase, failures by kind (last hour and all time), the last 20 failures with their notes, the charges, and the restore queue. When the service does not answer, the page says so. It is read-only and has no login: do not expose it. The page has no external script or font, and writes server text as text, so a note cannot add markup.
+
+`/metrics` has the same numbers in the Prometheus text format: `microvm_vms{state}`, `microvm_failures_total{kind}`, `microvm_transitions_total{to_state}`, `microvm_boot_ms{quantile}`, `microvm_phase_ms{phase}`, the charge totals, `microvm_refused_total{reason}`, `microvm_reconciler_fixed_total{kind}` and the restore queue. The refused and reconciler counts are kept in memory and restart at zero with the service. Everything else comes from the database.
+
 ### 3.5 Storage
+
+Three tables: `vms` (one row per VM, with its history as JSON), `charges` (one row per VM that ran) and `events` (one row per change of state). The code uses plain SQL and compare-and-set only, so a move to Postgres changes the connection layer and the JSON functions, not the rules.
 
 SQLite in WAL mode with `synchronous=NORMAL`: no wait for the disk on every commit. A power cut can lose the last few transactions but cannot corrupt the file. `GET /vms` uses keyset pagination on `rowid`, so pages have no gaps or repeats even while rows are inserted.
 
@@ -323,13 +360,57 @@ uv run pytest -m slow -s                     # one million VM lifecycles
 | `test_lifecycle.py` | delete (idempotent, concurrent, mid-boot, racing the end of a boot), capacity under a race, shutdown, recovery |
 | `test_firecracker.py` | the real driver against the fake binary: a failure at each request, missing kernel or binary, early exit, missing socket, silent guest, cancelled boot, orphans with and without a pid file, recycled pid, console text arriving one character at a time, then POST, GET and DELETE through the service with a real process behind it |
 | `test_exec.py` | the endpoint's rules (404, 409, 422, 502) against the fake driver, then **real microVMs** (skipped without `/dev/kvm` and the agent image settings): output and exit codes, that it is the guest and not the host, a timeout killing the whole process group, the 1 MiB cap, parallel commands, two VMs not sharing a disk, files removed on stop, and a full POST, exec, DELETE through the service |
+| `test_billing.py` | the charge rules against the fake driver: one charge per VM that ran, a started second billed, fifty concurrent deletes, a failed boot and a delete during boot free, a dead VM and a restart charged once, the charge and the state change rolling back together, the database refusing a second row, twenty threads racing for one charge, paging and summary |
+| `test_events.py` | the event of every state change and its kind for each way to fail, the event and the state change rolling back together, paging and filters, percentiles, the dashboard numbers against `/stats`, the window, the refused and reconciler counters, the format of `/metrics` line by line, and that the page has no external address and never writes server text as HTML |
 | `test_restore.py` | start from a snapshot, against real VMs: speed, isolation, parallel restores, cleanup, one build. The 503 rule runs without a VM |
 | `test_chaos.py` | faults from outside, against real VMs (run with `RUN_CHAOS=1` and the 128 MB agent image): the service killed with `kill -9` mid-boot and restarted, Firecracker killed during boot, a full disk during the copy, Firecracker killed while running, a healthy VM left alone, a stray process killed. Each test checks the host for leaks afterwards |
+| `test_monkey.py` | a seeded random mix of creates, replays, deletes, execs, process kills and service kills. At the end it checks the host, the history, that every running VM answers, that every VM that ran has exactly one charge, and that the events of every VM match its history |
+| `test_load.py` | the load test (6.1). `-m slow`, real VMs, `RUN_CHAOS=1` |
+| `test_load_helpers.py` | the checks of the load test, without VMs: the client that retries a 503, and the audit, which must see each kind of damage that the tests do to a good database |
 | `test_million.py` | one million create-and-delete cycles |
 
 `fake_firecracker.py` creates the socket, answers the same requests, rejects what the real one rejects and prints a boot log ending in a login prompt. Its mode is set with `FAKE_FC_MODE`: `ok`, `fail:<path>`, `exit_early`, `no_socket`, `no_ready`, `slow_chars`, `slow_api:<ms>`. The driver's own code (spawning, sockets, HTTP, disk copies, killing) runs for real, only the hypervisor is fake. The tests build their own launcher script for it, so they do not depend on the executable bit.
 
 The tests were checked by breaking the code on purpose: removing cleanup, the timeout, the compare-and-set, the capacity check or the process kill each made the matching tests fail.
+
+---
+
+### 6.1 Load test
+
+`tests/test_load.py` starts the real service with snapshots and puts `LOAD_VMS` (default 100) real VMs through these phases:
+
+| phase | what happens | what it proves |
+| --- | --- | --- |
+| ramp | N clients create N VMs at once | the queue and the 503 answers work: clients retry with the same key and all N VMs start |
+| liveness | every VM runs a command that writes its own id to the same file and reads it back | each VM answers, and no two VMs share a disk |
+| duplicates | 30 keys sent again, four at a time, then one key with another body | the same VM comes back every time, no new VM, `409` for the other body |
+| kills | 10% of the Firecracker processes get `kill -9` | the reconciler fails them as `process_died`, replacements start |
+| churn | 20% of the VMs are deleted by three callers each while as many are created | deletes are idempotent, freed slots are reused |
+| crash | the service gets `kill -9` in the middle of a wave of creates, then restarts | no microVM or file is left, every VM that ran is charged |
+| again | N VMs after the restart, then `SIGTERM` | the service works after recovery and the shutdown stops every VM |
+| audit | the database file is read again, without the service | see below |
+
+The test does not take the service's word. Two checks come from outside. The clients keep their own record of every VM that they saw `running`: each of these must have a charge. The audit reads the database file with its own rules and reports anything wrong:
+
+- a VM that is not finished, or a step that is not allowed
+- events that differ from the history
+- a failure without one of the five kinds, or without a note
+- a VM that ran and has no charge, or a VM that never ran and has one
+- an amount that is not what the rule gives
+- a file left in the work folder
+
+The ramp, the kills, the crash and the shutdown also check the host: no process or file without a VM. A failed assertion prints the first failure events with their kind and note: the dashboard's answer to what broke. At the end the test writes `logs/load/load_<N>_<time>.json` with the ramp time, the latency of the clients, the refused requests, the boot phases, the failures by kind, the charges and the result of the audit.
+
+```bash
+source env.sh
+free -m; df -h ~                                   # the test guesses 64 MiB of memory and disk per VM
+RUN_CHAOS=1 MICROVM_ROOTFS=~/agent.ext4 LOAD_VMS=20 uv run pytest -m slow tests/test_load.py -s --basetemp=$HOME/pt
+RUN_CHAOS=1 MICROVM_ROOTFS=~/agent.ext4 uv run pytest -m slow tests/test_load.py -s --basetemp=$HOME/pt
+```
+
+The test skips, with the numbers, when the host has less memory or disk than the guess. `LOAD_FORCE=1` runs it anyway. To try other restore limits, set `MICROVM_RESTORE_CONCURRENCY` and `MICROVM_RESTORE_QUEUE` in the shell. The test passes them to the service.
+
+A restart ends every running VM: the VM processes belong to the service that started them, so recovery stops them and marks them `failed` with the kind `orphaned_by_restart`. The crash phase checks that this is clean. It does not check that the VMs survive.
 
 ---
 
@@ -550,6 +631,10 @@ Purge everything: stop the service, kill leftover `firecracker` processes, delet
 - `DELETE` on a `failed` VM does not retry its cleanup. The reconciler retries it at the next pass
 - every worker would run the reconciler. This is safe (compare-and-set) but wasteful. A leader lease fixes it
 - a reconciler pass scans `/proc` once, so it grows with the number of processes on the host
+- a service restart ends every running VM. The service does not take over the microVMs of the process that died
+- the `events` table only grows. There is no retention: a job that deletes old events is needed for a service that runs for months. The dashboard reads the last 1000 boots and 20 failures, so it stays fast
+- the dashboard has no login. Put it behind the network, a proxy, or add authentication before it leaves a private network
+- the charges are written, but nothing pays them. There is no invoice, no currency, no rate by plan, and the prices are placeholders
 - `MAX_LIVE` is a count. It does not check the host's memory, CPU or free disk. 100 VMs with full disk copies need about 12.8 GB of disk (7.7)
 - boot is about 1 s on the nested setup, of which the kernel is about 600 ms
 - a restore needs `MICROVM_SNAPSHOT_SIZES` (7.7) and covers only the sizes listed there. Other sizes boot cold, so `POST /vms` takes 1 to 2 s for them
