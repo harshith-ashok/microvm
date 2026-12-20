@@ -5,6 +5,7 @@ The page uses only the public API. These tests check what the server must provid
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -22,8 +23,7 @@ async def make(env, count: int, prefix: str) -> list[str]:
 
 async def test_ui_page(env):
     r = await env.client.get("/ui")
-    assert r.status_code == 200 and r.headers["content-type"].startswith(
-        "text/html")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
     assert r.text == PAGE
 
 
@@ -33,11 +33,15 @@ def test_ui_page_is_self_contained():
     assert "eval(" not in PAGE
 
 
+def test_ui_page_does_not_need_a_secure_page():
+    # crypto.randomUUID exists only on HTTPS and localhost. The page is often opened by IP address.
+    assert "randomUUID" not in PAGE and "getRandomValues" in PAGE
+
+
 def test_ui_page_creates_with_one_key_per_click():
     # The key is made once, before the retry loop. A retry must send the same key.
-    create = PAGE[PAGE.index("async function createOne")
-                             :PAGE.index("async function create()")]
-    assert create.index("randomUUID") < create.index("for (")
+    create = PAGE[PAGE.index("async function createOne"):PAGE.index("async function create()")]
+    assert create.index("newKey()") < create.index("for (")
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -45,8 +49,7 @@ def test_ui_script_has_no_syntax_error(tmp_path):
     script = re.search(r"<script>(.*)</script>", PAGE, re.S).group(1)
     path = tmp_path / "ui.js"
     path.write_text(script)
-    done = subprocess.run(["node", "--check", str(path)],
-                          capture_output=True, text=True)
+    done = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
 
 
@@ -83,3 +86,31 @@ async def test_filtered_list_pages_without_gaps(env):
             break
         after = page["next"]
     assert seen == ids[1::2]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_ui_script_behaves(tmp_path):
+    # The script runs against a fake DOM, a fake xterm.js and a fake WebSocket: creating with retries on one key,
+    # the terminal address, input and output, resize, the exit message, and switching from one terminal to another.
+    script = tmp_path / "ui.js"
+    script.write_text(re.search(r"<script>(.*)</script>", PAGE, re.S).group(1))
+    done = subprocess.run(["node", str(Path(__file__).parent / "ui_check.js"), str(script)], capture_output=True, text=True)
+    assert done.returncode == 0 and "FAIL" not in done.stdout, done.stdout + done.stderr
+
+
+async def test_static_files_are_served_from_the_static_folder(env, monkeypatch, tmp_path):
+    import main
+    (tmp_path / "xterm.js").write_text("// terminal")
+    (tmp_path / "secret.txt").write_text("no")
+    monkeypatch.setattr(main, "STATIC", tmp_path)
+    r = await env.client.get("/static/xterm.js")
+    assert r.status_code == 200 and r.text == "// terminal" and r.headers["content-type"].startswith("text/javascript")
+
+
+async def test_only_the_named_static_files_are_served(env, monkeypatch, tmp_path):
+    import main
+    (tmp_path / "secret.txt").write_text("no")
+    monkeypatch.setattr(main, "STATIC", tmp_path)
+    assert (await env.client.get("/static/secret.txt")).status_code == 404
+    assert (await env.client.get("/static/xterm.js")).status_code == 404            # allowed name, file not installed
+    assert (await env.client.get("/static/..%2fmain.py")).status_code == 404

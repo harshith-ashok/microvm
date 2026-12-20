@@ -1,6 +1,7 @@
 """The management page. One self-contained HTML file: no external script, font or image.
 
-The page lists live VMs, creates and stops them, and runs a command in one VM. It uses only the public API.
+The page lists live VMs, creates and stops them, and opens a terminal (xterm.js) in one VM. It uses only the
+public API. xterm.js comes from this server (/static), never from another site.
 Every text from the server goes into the page with textContent, never as HTML.
 """
 
@@ -10,6 +11,7 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>microVM</title>
+<link rel="stylesheet" href="/static/xterm.css">
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --text:#1c2330; --muted:#5d6879; --line:#dde1e8;
           --ok:#1a7f4b; --warn:#a86400; --bad:#b3261e; --accent:#3b6fd4; --term:#10141a; --termtext:#d8dee9; }
@@ -42,10 +44,8 @@ PAGE = r"""<!doctype html>
   .badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; border:1px solid var(--line); }
   .badge.running { color:var(--ok); border-color:var(--ok); }
   .badge.pending, .badge.starting, .badge.stopping { color:var(--warn); border-color:var(--warn); }
-  #screen { background:var(--term); color:var(--termtext); font:13px/1.4 ui-monospace, monospace; border-radius:8px;
-            padding:10px 12px; height:320px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; margin:10px 0; }
-  #screen .cmd { color:#7fb2ff; } #screen .err { color:#ff9a93; } #screen .meta { color:#8a94a6; }
-  #cmd { flex:1; min-width:240px; font:13px ui-monospace, monospace; }
+  #term { background:#0b0e13; border-radius:8px; padding:8px; height:460px; }
+  #term .xterm-viewport { background:#0b0e13 !important; }
 </style>
 </head>
 <body>
@@ -67,25 +67,20 @@ PAGE = r"""<!doctype html>
     <div id="vms"></div>
   </section>
   <section>
-    <h2>Console <span id="target" class="muted">no VM chosen</span></h2>
-    <div id="screen" role="log"></div>
-    <div class="row">
-      <input id="cmd" type="text" placeholder="command, for example: uname -a" autocomplete="off" spellcheck="false" disabled>
-      <span><label for="timeout">timeout s</label><input id="timeout" type="number" min="1" max="60" value="10"></span>
-      <button id="run" disabled>Run</button>
-      <button id="clear">Clear</button>
-    </div>
+    <h2>Terminal <span id="target" class="muted">no VM chosen</span> <span id="termState" class="muted"></span></h2>
+    <div id="termNote" class="bad"></div>
+    <div id="term"></div>
   </section>
 </main>
+<script src="/static/xterm.js"></script>
+<script src="/static/addon-fit.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const LIVE = "pending,starting,running,stopping";
 let vms = [];
 let picked = null;
-let busy = false;
-const sent = [];
-let sentAt = 0;
+let term = null, fit = null, socket = null, watcher = null;
 
 function el(tag, text, cls) {
   const e = document.createElement(tag);
@@ -101,32 +96,37 @@ function ago(seconds) {
   return Math.round(seconds / 3600) + " h";
 }
 
-function say(text, cls) {
-  const line = el("div", text, cls);
-  $("screen").appendChild(line);
-  $("screen").scrollTop = $("screen").scrollHeight;
-  return line;
-}
-
 async function detail(r) {
   try { const body = await r.json(); return typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail); }
   catch (e) { return "HTTP " + r.status; }
 }
 
-async function createOne(body) {
+function newKey() {
+  // Not the built-in UUID function: browsers offer it only on HTTPS or localhost, and this page is often opened by IP address.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function createOne(body, progress) {
   // One key for every retry of this click, so a lost answer or a busy service can never make two VMs.
-  const key = crypto.randomUUID();
+  const key = newKey();
   let last = "no answer";
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
       const r = await fetch("/vms", { method: "POST", cache: "no-store",
         headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(body) });
       if (r.status === 200 || r.status === 201) return { ok: true, vm: await r.json() };
-      if (r.status === 503) { last = await detail(r); await sleep(1000 * (Number(r.headers.get("Retry-After")) || 1)); continue; }
+      if (r.status === 503) {
+        last = await detail(r);
+        progress("waiting: " + last + " (try " + (attempt + 1) + " of 10)");
+        await sleep(1000 * (Number(r.headers.get("Retry-After")) || 1));
+        continue;
+      }
       if (r.status === 502) { const vm = await r.json(); return { ok: false, vm: vm, text: vm.error || "the VM failed to boot" }; }
       return { ok: false, text: await detail(r) };
     } catch (e) {
       last = String(e.message || e);
+      progress("waiting: " + last + " (try " + (attempt + 1) + " of 10)");
       await sleep(1000);
     }
   }
@@ -137,8 +137,15 @@ async function create() {
   const body = { vcpus: Number($("vcpus").value), mem_mib: Number($("mem").value) };
   const count = Math.max(1, Math.min(20, Number($("count").value) || 1));
   $("create").disabled = true;
+  $("createStatus").className = "muted";
   $("createStatus").textContent = "creating " + count + (count === 1 ? " VM" : " VMs") + " ...";
-  const results = await Promise.all(Array.from({ length: count }, () => createOne(body)));
+  const progress = (text) => { $("createStatus").textContent = text; };
+  let results;
+  try {
+    results = await Promise.all(Array.from({ length: count }, () => createOne(body, progress)));
+  } catch (e) {                                       // a bug in this page must show up, not leave the button stuck
+    results = [{ ok: false, text: "the page failed: " + (e.message || e) }];
+  }
   const good = results.filter((r) => r.ok);
   const bad = results.filter((r) => !r.ok);
   $("createStatus").textContent = good.length + " running" + (bad.length ? ", " + bad.length + " failed: " + bad[0].text : "");
@@ -158,14 +165,62 @@ async function stop(id, button) {
   sure = null; button.disabled = true;
   try {
     const r = await fetch("/vms/" + encodeURIComponent(id), { method: "DELETE" });
-    if (!r.ok) say("stop " + id + " failed: " + await detail(r), "err");
-  } catch (e) { say("stop " + id + " failed: " + e.message, "err"); }
+    if (!r.ok) $("banner").textContent = "stop " + id + " failed: " + await detail(r);
+  } catch (e) { $("banner").textContent = "stop " + id + " failed: " + e.message; }
   await refresh();
 }
 
-function pick(id) {
-  picked = id;
-  draw();
+function pick(id) { picked = id; draw(); }
+
+function plain(text) { return String(text).replace(/[\u0000-\u001f\u007f]/g, " "); }
+
+function closeTerminal() {
+  if (socket) { socket.onclose = null; socket.close(); socket = null; }
+  if (watcher) { watcher.disconnect(); watcher = null; }
+  if (term) { term.dispose(); term = null; }
+  fit = null;
+  clear($("term"));
+  $("termState").textContent = "";
+}
+
+function control(message) {
+  const grey = (text) => term.write("\r\n\u001b[90m[" + plain(text) + "]\u001b[0m\r\n");
+  if ("exit" in message) grey("shell exited with code " + message.exit);
+  else if (message.closed) grey(message.closed);
+  else if (message.error) term.write("\r\n\u001b[31m" + plain(message.error) + "\u001b[0m\r\n");
+}
+
+function openTerminal(id) {
+  closeTerminal();
+  pick(id);
+  $("termNote").textContent = "";
+  if (!window.Terminal || !window.FitAddon) {
+    $("termNote").textContent = "The terminal files are missing. Put xterm.js, xterm.css and addon-fit.js in the static folder.";
+    return;
+  }
+  term = new Terminal({ cursorBlink: true, scrollback: 5000, fontSize: 13,
+                        fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                        theme: { background: "#0b0e13", foreground: "#d8dee9" } });
+  fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open($("term"));
+  fit.fit();
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(scheme + "://" + location.host + "/vms/" + encodeURIComponent(id) + "/shell?cols=" + term.cols + "&rows=" + term.rows);
+  socket = ws;
+  ws.binaryType = "arraybuffer";
+  const encoder = new TextEncoder();
+  ws.onopen = () => { $("termState").textContent = "connected"; term.focus(); };
+  ws.onmessage = (e) => {
+    if (typeof e.data === "string") control(JSON.parse(e.data));
+    else term.write(new Uint8Array(e.data));
+  };
+  ws.onclose = () => { $("termState").textContent = "closed"; };
+  term.onData((text) => { if (ws.readyState === 1) ws.send(encoder.encode(text)); });
+  term.onBinary((text) => { if (ws.readyState === 1) ws.send(Uint8Array.from(text, (c) => c.charCodeAt(0))); });
+  term.onResize((size) => { if (ws.readyState === 1) ws.send(JSON.stringify({ resize: [size.cols, size.rows] })); });
+  watcher = new ResizeObserver(() => { if (fit) fit.fit(); });
+  watcher.observe($("term"));
 }
 
 function draw() {
@@ -187,7 +242,7 @@ function draw() {
       row.appendChild(el("td", vm.boot_ms === null ? "" : Math.round(vm.boot_ms), "num"));
       row.appendChild(el("td", ago(now - vm.history[0].at), "num"));
       const actions = el("td", undefined, "num");
-      const use = el("button", "Console"); use.disabled = vm.state !== "running"; use.addEventListener("click", () => pick(vm.id));
+      const use = el("button", "Terminal"); use.disabled = vm.state !== "running"; use.addEventListener("click", () => openTerminal(vm.id));
       const off = el("button", "Stop", "danger"); off.disabled = vm.state === "stopping"; off.addEventListener("click", () => stop(vm.id, off));
       actions.appendChild(use); actions.appendChild(document.createTextNode(" ")); actions.appendChild(off);
       row.appendChild(actions);
@@ -196,10 +251,7 @@ function draw() {
     t.appendChild(body); box.appendChild(t);
   }
   const current = vms.find((v) => v.id === picked);
-  const usable = !!current && current.state === "running";
-  $("target").textContent = !picked ? "no VM chosen" : usable ? picked : picked + " is not running";
-  $("cmd").disabled = !usable || busy;
-  $("run").disabled = !usable || busy;
+  $("target").textContent = !picked ? "no VM chosen" : current && current.state === "running" ? picked : picked + " is not running";
 }
 
 async function refresh() {
@@ -214,39 +266,7 @@ async function refresh() {
   draw();
 }
 
-async function run() {
-  const cmd = $("cmd").value;
-  if (!cmd.trim() || !picked || busy) return;
-  const id = picked;
-  sent.push(cmd); sentAt = sent.length;
-  $("cmd").value = "";
-  busy = true; draw();
-  say(id + " $ " + cmd, "cmd");
-  try {
-    const timeout = Math.max(1, Math.min(60, Number($("timeout").value) || 10));
-    const r = await fetch("/vms/" + encodeURIComponent(id) + "/exec", { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cmd: cmd, timeout: timeout }) });
-    if (!r.ok) { say(await detail(r), "err"); }
-    else {
-      const out = await r.json();
-      if (out.stdout) say(out.stdout.replace(/\n$/, ""));
-      if (out.stderr) say(out.stderr.replace(/\n$/, ""), "err");
-      say(out.timed_out ? "timed out after " + timeout + " s" : "exit " + out.exit_code + " in " + Math.round(out.duration_ms) + " ms",
-          out.exit_code === 0 && !out.timed_out ? "meta" : "err");
-    }
-  } catch (e) { say("request failed: " + e.message, "err"); }
-  busy = false; draw();
-  $("cmd").focus();
-}
-
 $("create").addEventListener("click", create);
-$("run").addEventListener("click", run);
-$("clear").addEventListener("click", () => clear($("screen")));
-$("cmd").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") { run(); }
-  else if (e.key === "ArrowUp" && sentAt > 0) { sentAt--; $("cmd").value = sent[sentAt]; e.preventDefault(); }
-  else if (e.key === "ArrowDown" && sentAt < sent.length) { sentAt++; $("cmd").value = sent[sentAt] || ""; e.preventDefault(); }
-});
 refresh(); setInterval(refresh, 2000);
 </script>
 </body>

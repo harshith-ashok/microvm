@@ -185,3 +185,28 @@ async def test_exec_through_service(env, tmp_path, monkeypatch):
     assert (await env.client.delete(f"/vms/{vm_id}")).json()["state"] == "stopped"
     assert (await env.client.post(f"/vms/{vm_id}/exec", {"cmd": "true"})).status_code == 409
     assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_hint_names_a_guest_reset():
+    # Firecracker prints this line when the guest asks for a reset. The hint names the usual cause.
+    from firecracker_driver import guest_reset_hint
+    line = "[anonymous-instance:fc_vcpu 0] Received KVM_SYSTEM_EVENT: type: 2, event: [0]"
+    assert "MICROVM_ROOTFS" in guest_reset_hint(line)
+    assert guest_reset_hint("login: ") == ""
+
+
+@real
+async def test_image_without_agent_fails_with_a_hint(tmp_path):
+    # An empty disk has no /init. The kernel panics and resets. The error must say what to check.
+    import shutil
+    import subprocess
+    if shutil.which("mkfs.ext4") is None:
+        pytest.skip("mkfs.ext4 is not installed")
+    empty = tmp_path / "empty.ext4"
+    subprocess.run(["truncate", "-s", "16M", str(empty)], check=True)
+    subprocess.run(["mkfs.ext4", "-q", str(empty)], check=True)
+    drv = make_real_driver(tmp_path / "work")
+    drv._rootfs = str(empty)
+    drv._ready_timeout = 20.0
+    with pytest.raises(DriverError, match="MICROVM_ROOTFS"):
+        await drv.boot(uuid.uuid4().hex[:12], 1, 128)

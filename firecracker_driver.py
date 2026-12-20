@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from shellwire import ShellSession
+
 log = logging.getLogger("microvm")
 
 READY_MARKER = "login:"
@@ -57,6 +59,16 @@ class Handle:
     buffer: str = ""                                        # the last few KB the guest printed
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     reader: asyncio.Task | None = None
+
+
+def guest_reset_hint(console: str) -> str:
+    """Firecracker exits with code 0 when the guest asks for a reset. A kernel panic does that with panic=1,
+    so the exit code alone says nothing. Name the usual cause: an image without the agent."""
+    if "KVM_SYSTEM_EVENT" not in console:
+        return ""
+    return (" | the guest restarted itself: the kernel panicked or init exited before the agent was ready. "
+            "Check that MICROVM_ROOTFS is the agent image (it must contain /init and the agent), "
+            "and start the service with MICROVM_KEEP_LOGS=1 to keep the guest's console.")
 
 
 class FirecrackerDriver:
@@ -290,7 +302,8 @@ class FirecrackerDriver:
         if ready in done:
             return
         if exited in done:
-            raise DriverError(f"firecracker exited with code {handle.proc.returncode} during boot: {self._tail(handle)}")
+            raise DriverError(f"firecracker exited with code {handle.proc.returncode} during boot: {self._tail(handle)}"
+                              + guest_reset_hint(handle.buffer))
         raise DriverError(f"guest never printed {self._ready_marker!r} within {self._ready_timeout}s: {self._tail(handle)}")
 
     # A snapshot is the saved state of a VM that has booted and has its agent running: CPU state,
@@ -499,15 +512,15 @@ class FirecrackerDriver:
         return ids
 
 
-    async def exec(self, vm_id: str, cmd: str, timeout: float = 10.0) -> dict:
-        """Run `sh -c cmd` inside the guest. Returns exit_code, stdout, stderr, timed_out, duration_ms.
-        Firecracker shows the guest's vsock device as a unix socket on the host: connect to it, name the
-        agent's port with `CONNECT <port>`, then send one JSON line and read one JSON line back."""
+    async def _connect_agent(self, vm_id: str, wait: float):
+        """Open a connection to the guest agent. Returns (reader, writer). The caller sends the first line.
+        Firecracker shows the guest's vsock device as a unix socket on the host: connect to it and name the
+        agent's port with `CONNECT <port>`. A VM that was just restored can be slow when many VMs start work at
+        once, so `wait` sets how long we wait for the guest to accept."""
         self._check(vm_id)
         path = self._path(vm_id, "vsock")
         if not path.exists():
             raise DriverError("this VM has no vsock device (start the service with MICROVM_VSOCK=1)")
-        started = time.perf_counter()
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_unix_connection(str(path), limit=EXEC_REPLY_LIMIT), EXEC_CONNECT_TIMEOUT)
@@ -516,15 +529,24 @@ class FirecrackerDriver:
         try:
             writer.write(f"CONNECT {AGENT_PORT}\n".encode())
             await writer.drain()
-            # A VM that was just restored can be slow when many VMs start work at once. The caller's own
-            # timeout also sets how long we wait for the guest to accept. No command has been sent yet.
-            accept_limit = max(EXEC_CONNECT_TIMEOUT, timeout)
+            accept_limit = max(EXEC_CONNECT_TIMEOUT, wait)
             try:
                 answer = await asyncio.wait_for(reader.readline(), accept_limit)
             except asyncio.TimeoutError:
                 raise DriverError(f"the guest did not accept the connection within {accept_limit:g}s") from None
             if not answer.startswith(b"OK"):
                 raise DriverError(f"the guest agent did not accept the connection: {answer!r}")
+        except BaseException:
+            writer.close()
+            raise
+        return reader, writer
+
+    async def exec(self, vm_id: str, cmd: str, timeout: float = 10.0) -> dict:
+        """Run `sh -c cmd` inside the guest. Returns exit_code, stdout, stderr, timed_out, duration_ms.
+        One JSON line goes to the agent and one JSON line comes back."""
+        started = time.perf_counter()
+        reader, writer = await self._connect_agent(vm_id, timeout)
+        try:
             writer.write(json.dumps({"cmd": cmd, "timeout": timeout}).encode() + b"\n")
             await writer.drain()
             try:
@@ -540,6 +562,27 @@ class FirecrackerDriver:
             writer.close()
         result["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
         return result
+
+    async def shell(self, vm_id: str, cols: int = 80, rows: int = 24) -> ShellSession:
+        """Start a shell on a pseudo-terminal in the guest. The caller must close the session."""
+        reader, writer = await self._connect_agent(vm_id, EXEC_CONNECT_TIMEOUT)
+        try:
+            writer.write(json.dumps({"shell": {"cols": cols, "rows": rows}}).encode() + b"\n")
+            await writer.drain()
+            # The agent reads our first line with a buffered reader. Send nothing else until it answers.
+            answer = await asyncio.wait_for(reader.readline(), EXEC_CONNECT_TIMEOUT)
+            reply = json.loads(answer or b"{}")
+            if reply.get("shell") != "ok":
+                why = reply.get("error") or ("no answer: is the agent image new enough? Rebuild it with guest/build.sh"
+                                             if not answer else repr(answer))
+                raise DriverError(f"the guest agent did not start a shell: {why}")
+        except (asyncio.TimeoutError, ConnectionError, ValueError) as exc:
+            writer.close()
+            raise DriverError(f"shell failed: {exc!r}") from exc
+        except BaseException:
+            writer.close()
+            raise
+        return ShellSession(reader, writer)
 
     async def _kill_process(self, proc: asyncio.subprocess.Process) -> None:
         if proc.returncode is not None:
