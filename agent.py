@@ -46,10 +46,12 @@ def run(cmd: str, timeout: float) -> dict:
         out, err = proc.communicate(timeout=timeout)
         timed_out = False
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)          # the shell and everything it started
+        # the shell and everything it started
+        os.killpg(proc.pid, signal.SIGKILL)
         out, err = proc.communicate()
         timed_out = True
-    code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode      # killed by signal n -> 128+n
+    code = proc.returncode if proc.returncode >= 0 else 128 - \
+        proc.returncode      # killed by signal n -> 128+n
     return {"exit_code": code, "timed_out": timed_out,
             "stdout": out[:MAX_OUTPUT].decode(errors="replace"),
             "stderr": err[:MAX_OUTPUT].decode(errors="replace")}
@@ -97,7 +99,8 @@ def session_members(sid: int) -> list[int]:
     for name in os.listdir("/proc"):
         if name.isdigit():
             try:
-                fields = open(f"/proc/{name}/stat").read().rsplit(")", 1)[1].split()
+                fields = open(
+                    f"/proc/{name}/stat").read().rsplit(")", 1)[1].split()
             except (OSError, IndexError):
                 continue
             if int(fields[3]) == sid:                      # field 6 of stat: the session id
@@ -141,14 +144,16 @@ def shell_session(conn: socket.socket, cols: int, rows: int) -> None:
     try:
         proc, master = open_terminal(cols, rows)
     except Exception as exc:                          # tell the host why, instead of closing without a word
-        conn.sendall((json.dumps({"error": f"cannot start a shell: {exc!r}"}) + "\n").encode())
+        conn.sendall(
+            (json.dumps({"error": f"cannot start a shell: {exc!r}"}) + "\n").encode())
         return
     conn.sendall(b'{"shell": "ok"}\n')
     inbox, to_shell = bytearray(), bytearray()
     host_gone = False
     try:
         while not host_gone:
-            readable, writable, _ = select.select([conn, master], [master] if to_shell else [], [], 0.2)
+            readable, writable, _ = select.select(
+                [conn, master], [master] if to_shell else [], [], 0.2)
             if master in readable:
                 try:
                     data = os.read(master, 65536)
@@ -182,14 +187,16 @@ def shell_session(conn: socket.socket, cols: int, rows: int) -> None:
                 break
         if not host_gone:
             try:
-                proc.wait(1.0)                        # the shell may still be closing when the terminal ends
+                # the shell may still be closing when the terminal ends
+                proc.wait(1.0)
             except subprocess.TimeoutExpired:
                 pass
             rest = read_all(master)
             if rest:
                 conn.sendall(pack(DATA, rest))
     except (OSError, ValueError):
-        host_gone = True                              # a broken connection or a bad frame ends the session
+        # a broken connection or a bad frame ends the session
+        host_gone = True
     finally:
         hang_up(proc)
         os.close(master)
@@ -203,12 +210,14 @@ def shell_session(conn: socket.socket, cols: int, rows: int) -> None:
 
 def handle(conn: socket.socket) -> None:
     with conn:
-        conn.settimeout(10)                           # a client that connects and says nothing must not hold a thread forever
+        # a client that connects and says nothing must not hold a thread forever
+        conn.settimeout(10)
         request = json.loads(conn.makefile().readline())
         conn.settimeout(None)
         if "shell" in request:
             size = request["shell"]
-            shell_session(conn, max(1, min(int(size["cols"]), 1000)), max(1, min(int(size["rows"]), 1000)))
+            shell_session(conn, max(1, min(int(size["cols"]), 1000)), max(
+                1, min(int(size["rows"]), 1000)))
             return
         reply = run(str(request["cmd"]), float(request["timeout"]))
         conn.sendall((json.dumps(reply) + "\n").encode())
