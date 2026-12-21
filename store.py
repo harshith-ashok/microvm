@@ -72,11 +72,13 @@ def _v(state) -> str:
 class Store:
     def __init__(self, path: str = "microvm.db", price_vcpu_second: int = PRICE_VCPU_SECOND_MICROS,
                  price_mib_second: int = PRICE_MIB_SECOND_MICROS) -> None:
-        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db = sqlite3.connect(
+            path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self._price_vcpu_second = price_vcpu_second
         self._price_mib_second = price_mib_second
-        self._write = threading.Lock()                   # one transaction at a time on this connection
+        # one transaction at a time on this connection
+        self._write = threading.Lock()
         if path != ":memory:":
             # WAL + NORMAL: no fsync on every commit. A power cut can lose the last
             # few transactions but cannot corrupt the file.
@@ -116,8 +118,10 @@ class Store:
                     (vm["id"], _v(vm["state"]), vm["vcpus"], vm["mem_mib"], vm["idempotency_key"],
                      vm["boot_ms"], vm["error"], json.dumps(vm["history"])),
                 )
-                first = vm["history"][0] if vm["history"] else {"at": time.time(), "state": _v(vm["state"])}
-                self._event(vm["id"], first["at"], None, first["state"], None, first.get("note"), None, None)
+                first = vm["history"][0] if vm["history"] else {
+                    "at": time.time(), "state": _v(vm["state"])}
+                self._event(vm["id"], first["at"], None,
+                            first["state"], None, first.get("note"), None, None)
         except sqlite3.IntegrityError:
             return InsertResult.DUPLICATE_KEY
         return InsertResult.OK
@@ -153,9 +157,11 @@ class Store:
             )
             if _v(new) == "failed" and kind is None:
                 kind = "unknown"
-            self._event(vm_id, now, before["state"], _v(new), kind, note, boot_ms, phases)
+            self._event(vm_id, now, before["state"], _v(
+                new), kind, note, boot_ms, phases)
             if before["state"] == "running":
-                self._charge(vm_id, before, now, "stopped" if _v(new) == "stopping" else "died")
+                self._charge(vm_id, before, now, "stopped" if _v(
+                    new) == "stopping" else "died")
         return True
 
     def _event(self, vm_id: str, at: float, from_state: str | None, to_state: str, kind: str | None,
@@ -168,24 +174,31 @@ class Store:
     def _charge(self, vm_id: str, vm: sqlite3.Row, ended_at: float, reason: str) -> None:
         """Write the charge for one VM. Runs inside the transaction of the move out of `running`."""
         history = json.loads(vm["history"])
-        started_at = next(e["at"] for e in reversed(history) if e["state"] == "running")
-        seconds = max(1, math.ceil(ended_at - started_at))           # a started second is a billed second
-        amount = seconds * (vm["vcpus"] * self._price_vcpu_second + vm["mem_mib"] * self._price_mib_second)
+        started_at = next(e["at"] for e in reversed(
+            history) if e["state"] == "running")
+        # a started second is a billed second
+        seconds = max(1, math.ceil(ended_at - started_at))
+        amount = seconds * \
+            (vm["vcpus"] * self._price_vcpu_second +
+             vm["mem_mib"] * self._price_mib_second)
         # ON CONFLICT DO NOTHING is a second guard. The primary key refuses a second row anyway.
         self.db.execute(
             "INSERT INTO charges (vm_id, vcpus, mem_mib, started_at, ended_at, billed_seconds, amount_micros, reason) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(vm_id) DO NOTHING",
-            (vm_id, vm["vcpus"], vm["mem_mib"], started_at, ended_at, seconds, amount, reason),
+            (vm_id, vm["vcpus"], vm["mem_mib"], started_at,
+             ended_at, seconds, amount, reason),
         )
 
     def get_charge(self, vm_id: str) -> dict | None:
-        row = self.db.execute("SELECT * FROM charges WHERE vm_id = ?", (vm_id,)).fetchone()
+        row = self.db.execute(
+            "SELECT * FROM charges WHERE vm_id = ?", (vm_id,)).fetchone()
         return dict(row) if row else None
 
     def list_charges(self, limit: int = 100, after: int = 0) -> tuple[list[dict], int | None]:
         """Keyset pagination, like list(): pass the previous page's `next` as `after`."""
         rows = self.db.execute(
-            "SELECT rowid AS _rowid, * FROM charges WHERE rowid > ? ORDER BY rowid LIMIT ?", (after, limit)
+            "SELECT rowid AS _rowid, * FROM charges WHERE rowid > ? ORDER BY rowid LIMIT ?", (
+                after, limit)
         ).fetchall()
         charges = [{k: r[k] for k in r.keys() if k != "_rowid"} for r in rows]
         return charges, (rows[-1]["_rowid"] if len(rows) == limit else None)
@@ -223,7 +236,8 @@ class Store:
 
     def transition_counts(self) -> dict[str, int]:
         """How many times a VM has entered each state, since the database was created."""
-        rows = self.db.execute("SELECT to_state, COUNT(*) AS n FROM events GROUP BY to_state").fetchall()
+        rows = self.db.execute(
+            "SELECT to_state, COUNT(*) AS n FROM events GROUP BY to_state").fetchall()
         return {r["to_state"]: r["n"] for r in rows}
 
     def boot_samples(self, limit: int = 1000) -> list[dict]:
@@ -236,35 +250,44 @@ class Store:
     @staticmethod
     def _event_dict(row: sqlite3.Row) -> dict:
         event = dict(row)
-        event["phases"] = json.loads(event["phases"]) if event["phases"] else None
+        event["phases"] = json.loads(
+            event["phases"]) if event["phases"] else None
         return event
 
     def list_by_states(self, states) -> list[dict]:
         wanted = [_v(x) for x in states]
         marks = ",".join("?" * len(wanted))
-        rows = self.db.execute(f"SELECT * FROM vms WHERE state IN ({marks}) ORDER BY rowid", wanted).fetchall()
+        rows = self.db.execute(
+            f"SELECT * FROM vms WHERE state IN ({marks}) ORDER BY rowid", wanted).fetchall()
         return [self._to_dict(r) for r in rows]
 
     def get(self, vm_id: str) -> dict | None:
-        row = self.db.execute("SELECT * FROM vms WHERE id = ?", (vm_id,)).fetchone()
+        row = self.db.execute(
+            "SELECT * FROM vms WHERE id = ?", (vm_id,)).fetchone()
         return self._to_dict(row)
 
     def get_by_key(self, key: str) -> dict | None:
-        row = self.db.execute("SELECT * FROM vms WHERE idempotency_key = ?", (key,)).fetchone()
+        row = self.db.execute(
+            "SELECT * FROM vms WHERE idempotency_key = ?", (key,)).fetchone()
         return self._to_dict(row)
 
-    def list(self, limit: int = 100, after: int = 0) -> tuple[list[dict], int | None]:
-        """Keyset pagination: pass the previous page's `next` as `after`."""
+    def list(self, limit: int = 100, after: int = 0, states: list[str] | None = None) -> tuple[list[dict], int | None]:
+        """Keyset pagination: pass the previous page's `next` as `after`. `states` keeps only VMs in those states."""
+        where, args = "rowid > ?", [after]
+        if states:
+            where += f" AND state IN ({','.join('?' * len(states))})"
+            args += states
         rows = self.db.execute(
-            "SELECT rowid AS _rowid, * FROM vms WHERE rowid > ? ORDER BY rowid LIMIT ?",
-            (after, limit),
+            f"SELECT rowid AS _rowid, * FROM vms WHERE {where} ORDER BY rowid LIMIT ?", (
+                *args, limit),
         ).fetchall()
         vms = [self._to_dict(r) for r in rows]
         next_after = rows[-1]["_rowid"] if len(rows) == limit else None
         return vms, next_after
 
     def counts(self) -> dict[str, int]:
-        rows = self.db.execute("SELECT state, COUNT(*) AS n FROM vms GROUP BY state").fetchall()
+        rows = self.db.execute(
+            "SELECT state, COUNT(*) AS n FROM vms GROUP BY state").fetchall()
         return {r["state"]: r["n"] for r in rows}
 
     @staticmethod
