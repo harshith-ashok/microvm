@@ -83,7 +83,8 @@ def open_terminal(cols: int, rows: int):
     terminal, so Ctrl-C reaches the foreground job and job control works."""
     master, slave = os.openpty()
     set_size(slave, cols, rows)
-    home = SHELL_ENV["HOME"] if os.path.isdir(SHELL_ENV["HOME"]) else "/"
+    # not isdir: a folder we may not enter fails the start
+    home = SHELL_ENV["HOME"] if os.access(SHELL_ENV["HOME"], os.X_OK) else "/"
     proc = subprocess.Popen(["sh", "-l"], stdin=slave, stdout=slave, stderr=slave, env=SHELL_ENV, cwd=home,
                             start_new_session=True, close_fds=True,
                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))

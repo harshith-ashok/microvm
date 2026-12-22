@@ -26,9 +26,11 @@ class Shell:
 
     def __init__(self, cols: int = 100, rows: int = 30) -> None:
         self.host, guest = socket.socketpair()
-        self.thread = threading.Thread(target=agent.handle, args=(guest,), daemon=True)
+        self.thread = threading.Thread(
+            target=agent.handle, args=(guest,), daemon=True)
         self.thread.start()
-        self.host.sendall((json.dumps({"shell": {"cols": cols, "rows": rows}}) + "\n").encode())
+        self.host.sendall(
+            (json.dumps({"shell": {"cols": cols, "rows": rows}}) + "\n").encode())
         self.text = b""
         self.exit_code = None
         self.buffer = bytearray()
@@ -61,7 +63,8 @@ class Shell:
         end = time.monotonic() + seconds
         while needle.encode() not in self.text:
             if time.monotonic() > end or not self.pump(0.2):
-                raise AssertionError(f"{needle!r} did not appear. Output so far: {self.text[-300:]!r}")
+                raise AssertionError(
+                    f"{needle!r} did not appear. Output so far: {self.text[-300:]!r}")
         return self.text.decode(errors="replace")
 
     def wait_for_number(self, name: str, seconds: float = 10.0) -> int:
@@ -69,7 +72,8 @@ class Shell:
         end = time.monotonic() + seconds
         while not (found := re.search(name.encode() + rb"=(\d+)", self.text)):
             if time.monotonic() > end or not self.pump(0.2):
-                raise AssertionError(f"{name}= did not appear. Output so far: {self.text[-300:]!r}")
+                raise AssertionError(
+                    f"{name}= did not appear. Output so far: {self.text[-300:]!r}")
         return int(found.group(1))
 
     def wait_for_exit(self, seconds: float = 10.0) -> int:
@@ -100,7 +104,8 @@ def gone(pid: int, seconds: float = 8.0) -> bool:
         except ProcessLookupError:
             return True
         try:
-            if os.waitpid(pid, os.WNOHANG)[0] == pid:        # a child of this test is a zombie until reaped
+            # a child of this test is a zombie until reaped
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
                 return True
         except ChildProcessError:
             pass
@@ -109,15 +114,19 @@ def gone(pid: int, seconds: float = 8.0) -> bool:
 
 
 def test_frames_are_taken_in_order_and_partial_frames_wait():
-    buffer = bytearray(agent.pack(agent.DATA, b"ab") + agent.pack(agent.RESIZE, b"1234") + agent.pack(agent.DATA, b"xyz")[:4])
-    assert list(agent.take_frames(buffer)) == [(agent.DATA, b"ab"), (agent.RESIZE, b"1234")]
+    buffer = bytearray(agent.pack(agent.DATA, b"ab") +
+                       agent.pack(agent.RESIZE, b"1234") + agent.pack(agent.DATA, b"xyz")[:4])
+    assert list(agent.take_frames(buffer)) == [
+        (agent.DATA, b"ab"), (agent.RESIZE, b"1234")]
     buffer += agent.pack(agent.DATA, b"xyz")[4:]
-    assert list(agent.take_frames(buffer)) == [(agent.DATA, b"xyz")] and not buffer
+    assert list(agent.take_frames(buffer)) == [
+        (agent.DATA, b"xyz")] and not buffer
 
 
 def test_a_frame_that_is_too_big_is_refused():
     with pytest.raises(ValueError):
-        list(agent.take_frames(bytearray(bytes([0]) + (agent.MAX_FRAME + 1).to_bytes(4, "big"))))
+        list(agent.take_frames(
+            bytearray(bytes([0]) + (agent.MAX_FRAME + 1).to_bytes(4, "big"))))
 
 
 def test_the_shell_runs_a_command(shell):
@@ -157,7 +166,8 @@ def test_ctrl_c_stops_the_job_and_not_the_shell(shell):
 
 def test_input_in_small_pieces_works(shell):
     wire = agent.pack(agent.DATA, b"echo $((9*9))\n")
-    for i in range(len(wire)):                                # one byte per send: frames cross every boundary
+    # one byte per send: frames cross every boundary
+    for i in range(len(wire)):
         shell.host.sendall(wire[i:i + 1])
         time.sleep(0.002)
     shell.wait_for("81")
@@ -171,7 +181,8 @@ def test_a_lot_of_output_arrives_whole(shell):
 
 def test_when_the_host_leaves_the_shell_and_its_jobs_end(shell):
     shell.type("echo pid=$$; sleep 300 & echo job=$!\n")
-    shell_pid, job_pid = shell.wait_for_number("pid"), shell.wait_for_number("job")
+    shell_pid, job_pid = shell.wait_for_number(
+        "pid"), shell.wait_for_number("job")
     shell.host.close()
     shell.thread.join(10)
     assert not shell.thread.is_alive()
@@ -225,4 +236,16 @@ def test_a_shell_that_cannot_start_says_why(monkeypatch):
 def test_the_guest_mounts_devpts_before_the_agent_starts():
     # Without /dev/pts the guest cannot give out terminals. A host with /dev/pts hides this, so check the file.
     init = (AGENT.parent / "init.sh").read_text()
-    assert "devpts" in init and init.index("devpts") < init.index("python3 /agent.py")
+    assert "devpts" in init and init.index(
+        "devpts") < init.index("python3 /agent.py")
+
+
+def test_a_home_folder_we_cannot_enter_is_not_used(monkeypatch):
+    # The guest agent runs as root, but this test runs as you. Your host has /root and you cannot enter it.
+    monkeypatch.setattr(agent.os, "access", lambda *_a, **_k: False)
+    session = Shell()
+    try:
+        session.type("echo here=$(pwd)x\n")
+        session.wait_for("here=/x")
+    finally:
+        session.close()
