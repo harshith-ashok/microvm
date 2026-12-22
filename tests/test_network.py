@@ -244,3 +244,17 @@ async def test_the_api_shows_the_address_of_a_running_vm(env, monkeypatch):
 async def test_without_the_network_the_api_has_no_net_field(env):
     created = await env.client.post("/vms", {}, key="net-2")
     assert "net" not in created.json()
+
+
+def test_a_tap_with_a_process_attached_is_busy(tmp_path):
+    from test_network_vms import CONFIG, busy_taps
+    for index, carrier in ((0, "0"), (1, "1"), (2, "1"), (3, "0")):
+        folder = tmp_path / CONFIG.tap(index)
+        folder.mkdir()
+        (folder / "carrier").write_text(carrier + "\n")
+    assert busy_taps(str(tmp_path)) == [CONFIG.tap(1), CONFIG.tap(2)]
+
+
+def test_missing_taps_are_not_busy(tmp_path):
+    from test_network_vms import busy_taps
+    assert busy_taps(str(tmp_path)) == []

@@ -54,6 +54,29 @@ def new_driver(workdir, snapshots: bool = False) -> FirecrackerDriver:
         snapshot_sizes=((1, 128),) if snapshots else (), net=pool)
 
 
+def busy_taps(sysfs: str = "/sys/class/net") -> list[str]:
+    # The taps of the pool that a process holds open. A tap with a process attached shows carrier 1.
+    # A free tap shows carrier 0, and a tap that does not exist has no file.
+    busy = []
+    for i in range(CONFIG.pool_size):
+        name = CONFIG.tap(i)
+        try:
+            if (Path(sysfs) / name / "carrier").read_text().strip() == "1":
+                busy.append(name)
+        except OSError:
+            pass
+    return busy
+
+
+@pytest.fixture(autouse=True)
+def taps_are_free():
+    # A leftover Firecracker holds its tap. The next VM on that tap then fails inside Firecracker with "Resource busy".
+    # Say what is wrong before the test starts.
+    if possible and (busy := busy_taps()):
+        pytest.fail(f"{len(busy)} taps are in use by another process ({', '.join(busy[:5])}). "
+                    "Find the process with `pgrep -af firecracker`. Stop the service and the leftovers, then run the test again")
+
+
 def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
@@ -200,6 +223,19 @@ async def test_a_vm_cannot_reach_the_lan(pair):
         pytest.skip("the router drops port 80 itself, so the test could not tell the firewall from the router")
     drv, a, _ = pair
     assert await connect_from(drv, a, router, 80) == "timeout"
+
+
+@real
+async def test_a_vm_cannot_reach_a_listener_on_the_lan(pair):
+    # Start a listener on another machine of the LAN, for example `python3 -m http.server 8140`.
+    # Then run the test with MICROVM_LAN_PROBE=<its address>:8140.
+    target = os.environ.get("MICROVM_LAN_PROBE")
+    if not target:
+        pytest.skip("set MICROVM_LAN_PROBE=<address of a LAN listener>:<port> to run this test")
+    host, _, port = target.rpartition(":")
+    assert host_can_connect(host, int(port)), f"the host cannot connect to {target} either, so the test would prove nothing"
+    drv, a, _ = pair
+    assert await connect_from(drv, a, host, int(port)) == "timeout"
 
 
 def _refused_by(host: str) -> bool:
