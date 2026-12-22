@@ -71,15 +71,18 @@ def _real_vm_possible() -> bool:
             and os.environ.get("MICROVM_VSOCK") == "1")
 
 
-real = pytest.mark.skipif(not _real_vm_possible(), reason="needs /dev/kvm and the agent image settings")
+real = pytest.mark.skipif(not _real_vm_possible(
+), reason="needs /dev/kvm and the agent image settings")
 
 
 def make_real_driver(workdir) -> FirecrackerDriver:
     # Build a driver that starts real microVMs. It reads the settings from the shell.
     e = os.environ
     return FirecrackerDriver(
-        binary=e["FIRECRACKER_BIN"], kernel=e["MICROVM_KERNEL"], rootfs=e["MICROVM_ROOTFS"], workdir=str(workdir),
-        boot_args=e.get("MICROVM_BOOT_ARGS", "console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init"),
+        binary=e["FIRECRACKER_BIN"], kernel=e["MICROVM_KERNEL"], rootfs=e["MICROVM_ROOTFS"], workdir=str(
+            workdir),
+        boot_args=e.get(
+            "MICROVM_BOOT_ARGS", "console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init"),
         ready_marker=e.get("MICROVM_READY_MARKER", "microvm-ready"), ready_timeout=30.0, vsock=True)
 
 
@@ -140,7 +143,26 @@ async def test_exec_parallel(vm):
     drv, vm_id, _ = vm
     started = time.monotonic()
     results = await asyncio.gather(*(drv.exec(vm_id, "sleep 0.5; echo ok") for _ in range(8)))
-    assert all(r["stdout"] == "ok\n" for r in results) and time.monotonic() - started < 2.5
+    assert all(r["stdout"] ==
+               "ok\n" for r in results) and time.monotonic() - started < 2.5
+
+
+@real
+async def test_exec_gate_limits_real_commands(vm):
+    # Six commands of one second each pass a gate with two slots. They need about three seconds, not one.
+    from admission import ExecGate
+    drv, vm_id, _ = vm
+    gate = ExecGate(2, 10)
+
+    async def run():
+        async with gate:
+            return await drv.exec(vm_id, "sleep 1; echo ok")
+
+    started = time.monotonic()
+    results = await asyncio.gather(*(run() for _ in range(6)))
+    elapsed = time.monotonic() - started
+    assert all(r["stdout"] == "ok\n" for r in results)
+    assert 2.9 <= elapsed < 8
 
 
 @real
@@ -162,7 +184,8 @@ async def test_stop_removes_files(vm):
     # The work folder has the vsock socket while the VM runs. After the stop, the folder is empty.
     # A command on the stopped VM raises an error.
     drv, vm_id, work = vm
-    assert any(p.name.startswith(vm_id) and ".vsock" in p.name for p in work.iterdir())
+    assert any(p.name.startswith(vm_id)
+               and ".vsock" in p.name for p in work.iterdir())
     await drv.stop(vm_id)
     assert list(work.iterdir()) == []
     with pytest.raises(DriverError):
@@ -181,7 +204,8 @@ async def test_exec_through_service(env, tmp_path, monkeypatch):
     vm_id = created.json()["id"]
     r = await env.client.post(f"/vms/{vm_id}/exec", {"cmd": "echo from the guest; exit 7"})
     assert r.status_code == 200
-    assert r.json()["stdout"] == "from the guest\n" and r.json()["exit_code"] == 7
+    assert r.json()["stdout"] == "from the guest\n" and r.json()[
+        "exit_code"] == 7
     assert (await env.client.delete(f"/vms/{vm_id}")).json()["state"] == "stopped"
     assert (await env.client.post(f"/vms/{vm_id}/exec", {"cmd": "true"})).status_code == 409
     assert list((tmp_path / "work").iterdir()) == []

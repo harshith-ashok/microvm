@@ -125,6 +125,7 @@ function draw(d) {
   const rows = [["VMs charged", d.charges.charged_vms], ["billed seconds", d.charges.billed_seconds],
                 ["total (micros)", d.charges.total_micros],
                 ["refused: full", d.counters.refused_capacity || 0], ["refused: too many starting", d.counters.refused_overloaded || 0],
+                ["refused: too many commands", d.counters.refused_exec_busy || 0],
                 ["reconciler: dead VMs", d.counters.reconciler_dead || 0], ["reconciler: stray", d.counters.reconciler_stray || 0]];
   if (d.driver) {
     rows.push(["restores waiting", d.driver.restore_queue_depth], ["restores running", d.driver.restores_running]);

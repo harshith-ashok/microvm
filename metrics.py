@@ -36,7 +36,8 @@ def dashboard_data(store, driver, counters, max_live: int, window: float = 3600.
     """Everything that the dashboard shows, as one JSON document."""
     now = time.time()
     states = store.counts()
-    occupied = sum(states.get(s, 0) for s in ("pending", "starting", "running", "stopping"))
+    occupied = sum(states.get(s, 0)
+                   for s in ("pending", "starting", "running", "stopping"))
     return {
         "generated_at": now,
         "states": {s: states.get(s, 0) for s in STATES},
@@ -89,9 +90,9 @@ def prometheus(store, driver, counters, max_live: int) -> str:
            [_line("microvm_billed_seconds_total", data["charges"]["billed_seconds"])])
     metric("microvm_charge_micros_total", "counter", "Amount charged, in millionths of a unit.",
            [_line("microvm_charge_micros_total", data["charges"]["total_micros"])])
-    metric("microvm_refused_total", "counter", "Create requests refused with 503 since the service started.",
+    metric("microvm_refused_total", "counter", "Requests refused with 503 since the service started.",
            [_line("microvm_refused_total", counters.get(k, 0), reason=k.removeprefix("refused_"))
-            for k in ("refused_capacity", "refused_overloaded")])
+            for k in ("refused_capacity", "refused_overloaded", "refused_exec_busy")])
     metric("microvm_reconciler_fixed_total", "counter", "Repairs by the reconciler since the service started.",
            [_line("microvm_reconciler_fixed_total", counters.get(k, 0), kind=k.removeprefix("reconciler_"))
             for k in ("reconciler_dead", "reconciler_stray")])
