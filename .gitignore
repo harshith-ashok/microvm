@@ -1,18 +1,24 @@
 .venv/
 __pycache__/
-*.db
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store
+
+# machine files
 vmlinux-*
 *.squashfs
 *.ext4
 squashfs-root/
-firecracker
 release-*/
-*.socket
+/firecracker
+*.db
 *.db-wal
 *.db-shm
-.DS_Store
-.gitignoreguest/.cache/
+*.socket
 guest/.cache/
+
+# generated
 logs/*.log
-!boot.log
-!boot.old.log
+tree.txt

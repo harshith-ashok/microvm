@@ -1,6 +1,8 @@
 # microVM service
 
-A FastAPI service that boots and stops Firecracker microVMs on request and keeps the full state history of every one. `POST /vms` returns once the guest is up (or says why it failed). Retries never create a second VM, failures clean up after themselves, and a crashed service recovers on the next start.
+A FastAPI service that boots and stops Firecracker microVMs on request and keeps the full state history of every one. `POST /vms` returns once the guest is up, or says why it failed. A retry never creates a second VM, a failure cleans up after itself, and a crashed service recovers on the next start. A VM can run commands, give a shell in the browser, and have a network.
+
+It runs on arm64 (a UTM VM on an Apple M3 Pro) and on x86_64 (a Dell with native KVM). Section 7 compares the two, section 8 lists what changes between them.
 
 ---
 
@@ -9,13 +11,16 @@ A FastAPI service that boots and stops Firecracker microVMs on request and keeps
 | part | file | job |
 | --- | --- | --- |
 | API and state machine | `main.py` | routes, boot and stop logic, shutdown, recovery |
-| Store | `store.py` | SQLite: atomic insert, compare-and-set transitions, history |
-| Real driver | `firecracker_driver.py` | boots and kills Firecracker processes, runs commands in them |
-| Fake driver | `FakeDriver` in `main.py` | pretends to boot, for tests and load tests |
-| Fake binary | `fake_firecracker.py` | stands in for `firecracker` so the boot and failure paths of the real driver can be tested without KVM |
-| Guest agent | `guest/agent.py` | runs inside the VM, executes commands and runs shells for the host over vsock |
+| Store | `store.py` | SQLite: atomic insert, compare-and-set transitions, history, charges, events |
+| Real driver | `firecracker_driver.py` | boots and kills Firecracker processes, restores snapshots, runs commands |
+| Fake driver, fake binary | `FakeDriver` in `main.py`, `fake_firecracker.py` | tests without KVM. The fake binary lets the real driver's boot and failure paths run |
+| Guest agent | `guest/agent.py` | runs in the VM, executes commands and shells for the host over vsock |
+| Network | `network.py`, `net/` | tap pool, addresses, guest setup script, firewall rules |
+| Limits | `admission.py` | the line for concurrent commands |
+| Pages | `dashboard.py`, `ui.py`, `shell.py`, `static/` | dashboard, management page, terminal |
+| Metrics | `metrics.py` | numbers for the dashboard and `/metrics` |
 
-The service talks to a driver through two calls, so the fake and the real one are interchangeable:
+The service talks to a driver through three calls, so the fake and the real one are interchangeable:
 
 ```python
 await driver.boot(vm_id, vcpus, mem_mib)   # returns phase timings when the VM is up, raises if it cannot be
@@ -23,7 +28,7 @@ await driver.stop(vm_id)                   # idempotent, removes everything the 
 await driver.exec(vm_id, cmd, timeout)     # runs a command in the guest, returns its output
 ```
 
-The driver is picked at startup: `MICROVM_DRIVER=firecracker` gives the real one, anything else the fake.
+`MICROVM_DRIVER=firecracker` picks the real driver. Anything else gives the fake one.
 
 ### 1.1 States
 
@@ -42,31 +47,30 @@ stateDiagram-v2
     running --> failed
 ```
 
-`stopping` and `stopped` come from `DELETE` and shutdown. `stopping -> failed` is a stop that failed. `pending -> failed` happens in restart recovery. `running -> failed` happens in restart recovery and when the reconciler finds that the process died. `failed` and `stopped` are final.
+`stopping` and `stopped` come from `DELETE` and shutdown. `stopping -> failed` is a stop that failed. `pending -> failed` and `running -> failed` happen in restart recovery. `running -> failed` also happens when the reconciler finds a dead process. `failed` and `stopped` are final.
 
-Every VM carries a history of its states with timestamps. The `running` entry also carries the boot phases, so `GET /vms/<id>` shows where the time went:
+Every VM has a history of states with timestamps. The `running` entry carries the boot phases, so `GET /vms/<id>` shows where the time went:
 
 ```
-boot phases (ms): {'copy_disk': 10, 'spawn': 1, 'socket': 5, 'configure': 1, 'instance_start': 7, 'guest_ready': 1017}
+boot phases (ms): {'queue': 159, 'copy_disk': 16, 'spawn': 1, 'socket': 5, 'restore': 6, 'guest_ready': 8, 'network': 17}
 ```
 
 ### 1.2 Repository
 
 ```
-main.py  store.py  metrics.py  dashboard.py  ui.py  shell.py  shellwire.py  admission.py  network.py  firecracker_driver.py  fake_firecracker.py  env.sh
-guest/        agent.py  init.sh  build.sh   the agent, the guest's /init, and the image builder
-net/          setup.sh  teardown.sh        the bridge, the tap pool and the firewall rules (4.3)
-deploy/       microvm.service  microvm-net.service
-tests/        conftest.py  test_service.py  test_failures.py  test_lifecycle.py  test_billing.py
-              test_events.py  test_firecracker.py  test_exec.py  test_admission.py  test_restore.py  test_chaos.py
-              test_monkey.py  test_million.py  test_ui.py  test_shell_agent.py
-              test_shell_bridge.py  test_shell.py  test_network.py  test_network_vms.py  ui_check.js
-static/       xterm.js  xterm.css  addon-fit.js   the terminal of /ui (xterm.js 5.5.0 and its fit addon)
+main.py  store.py  metrics.py  dashboard.py  ui.py  shell.py  shellwire.py  admission.py
+network.py  firecracker_driver.py  fake_firecracker.py  env.sh
+guest/        agent.py  init.sh  build.sh      the agent, the guest's /init, the image builder
+net/          setup.sh  teardown.sh            bridge, tap pool and firewall (4.3)
+deploy/       microvm-net.service              runs net/setup.sh at boot
+tests/        one file per area (6)
 benchmarks/   common.py  run_all.py  one file per experiment
-logs/benchmarks/          one log per run, plus summary.md
+logs/         benchmarks/  load/               one log per run, summary.md, load reports
+static/       xterm.js  xterm.css  addon-fit.js    the terminal (xterm.js 5.5.0 and its fit addon)
+setup_x86_linux.md                              setup of an x86_64 Linux host
 ```
 
-Git: edit only on the Mac. The Ubuntu VM only pulls, using a read-only deploy key (`git config core.sshCommand "ssh -i ~/.ssh/microvm_deploy -o IdentitiesOnly=yes"`, set in the repo config, not as an environment prefix). The kernel, disk images, firecracker binary, database and logs are in `.gitignore`.
+Git: edit only on the Mac. The Linux hosts only pull, with a read-only deploy key. The kernel, disk images, firecracker binary, database and run logs stay out of git (`.gitignore`). Host settings live in a file outside the repo (`~/env.microvm.sh` on the Dell). `env.sh` shows which variables to set.
 
 ---
 
@@ -74,33 +78,24 @@ Git: edit only on the Mac. The Ubuntu VM only pulls, using a read-only deploy ke
 
 | request | success | errors |
 | --- | --- | --- |
-| `POST /vms` + `Idempotency-Key` header, body `{"vcpus": 1-8, "mem_mib": 64-4096}` | `201` (`200` on a replay) | `422` bad input, `409` key reused with a different body, `502` boot failed, `503` at capacity (`Retry-After: 1`) |
-| `GET /vms/{id}` | `200` with the VM and its history. A `running` VM has a `net` object when the network is on (4.3) | `404` |
-| `GET /vms?limit=&after=&states=` | `200`, `{"vms": [...], "next": N or null}`. `states` is a comma list, for example `running,starting` | `422` unknown state |
-| `POST /vms/{id}/exec`, body `{"cmd": "...", "timeout": 10}` (timeout 0-60 s) | `200`, `{exit_code, stdout, stderr, timed_out, duration_ms}` | `404`, `409` VM is not `running`, `422` bad input, `502` the guest could not be reached, `503` too many commands (with `Retry-After: 1`) |
+| `POST /vms` + `Idempotency-Key` header, body `{"vcpus": 1-8, "mem_mib": 64-4096}` | `201` (`200` on a replay) | `422` bad input, `409` key reused with another body, `502` boot failed, `503` at capacity or too many VMs starting (`Retry-After: 1`) |
+| `GET /vms/{id}` | `200`, the VM and its history. A `running` VM has `net` when the network is on | `404` |
+| `GET /vms?limit=&after=&states=` | `200`, `{"vms": [...], "next": N or null}`. `states` is a comma list | `422` unknown state |
+| `POST /vms/{id}/exec`, `{"cmd": "...", "timeout": 10}` (0-60 s) | `200`, `{exit_code, stdout, stderr, timed_out, duration_ms}` | `404`, `409` not `running`, `422`, `502` guest unreachable, `503` too many commands |
 | `DELETE /vms/{id}` | `200`, the VM as `stopped` | `404` |
-| `GET /stats` | `200`, count per state | |
-| `GET /vms/{id}/charge` | `200`, the charge of a VM that has run | `404` unknown VM, or the VM has not left `running` yet or never ran |
-| `GET /events?limit=&after=&vm_id=&to_state=&kind=` | `200`, `{"events": [...], "next": N or null}` | |
-| `GET /metrics` | `200`, Prometheus text | |
-| `GET /dashboard` | `200`, the dashboard page (HTML) | |
-| `GET /ui` | `200`, the management page (HTML) | |
-| `WS /vms/{id}/shell?cols=&rows=` | a shell in the VM (see 4.1). Binary messages are input and output. Text messages carry `{"resize": [cols, rows]}` in and `{"exit": code}`, `{"closed": reason}` or `{"error": reason}` out | closed with `1008` and a reason: VM unknown or not `running`, too many shells on the VM, a page from another origin |
-| `GET /static/{name}` | `200`, `xterm.js`, `xterm.css` or `addon-fit.js` | `404` the file is not installed |
-| `GET /dashboard/data?window=3600` | `200`, the numbers of the dashboard as JSON | |
-| `GET /charges?limit=&after=` | `200`, `{"charges": [...], "next": N or null}` | |
-| `GET /charges/summary` | `200`, `{charged_vms, billed_seconds, total_micros}` | |
-
-Behaviour:
+| `WS /vms/{id}/shell?cols=&rows=` | a shell in the VM (4.1) | closed with `1008` and a reason |
+| `GET /stats` | count per state | |
+| `GET /vms/{id}/charge`, `/charges`, `/charges/summary` | the charge of a VM that ran, all charges, the totals | `404` |
+| `GET /events?limit=&after=&vm_id=&to_state=&kind=` | `{"events": [...], "next": N or null}` | |
+| `GET /metrics` | Prometheus text | |
+| `GET /dashboard`, `/dashboard/data?window=3600`, `/ui`, `/static/{name}` | the pages and their data | |
 
 - `POST` **waits** for the boot and returns a `running` VM. It does not answer `202`
-- one key = one operation = one outcome. A retry with the same key returns the same VM. A failed one returns the same failure (`502`), no second boot. A fresh attempt needs a **new key**
-- same key + different body = `409`
-- a duplicate that arrives while the first is still booting waits for the same boot
-- `DELETE` waits until the VM has stopped and is safe to repeat. Deleting a `failed` or `stopped` VM changes nothing
-- a `POST` whose VM is deleted mid-boot returns the VM as `stopped`
-- `exec` is not idempotent: every call runs the command again. A command that exceeds its timeout is killed with everything it started, and `timed_out` is `true`. Each of `stdout` and `stderr` is cut at 1 MiB. A failed exec does not change the VM's state
-- capacity is `MAX_LIVE` (default 100). `pending`, `starting`, `running` and `stopping` count. `failed` and `stopped` do not. A replay still works when the service is full
+- one key = one operation = one outcome. A retry returns the same VM. A failed boot returns the same failure (`502`) and boots nothing. A new attempt needs a **new key**. The same key with another body is `409`
+- a duplicate that arrives during a boot waits for the same boot
+- `DELETE` waits until the VM has stopped and is safe to repeat. A `POST` whose VM is deleted mid-boot returns it as `stopped`
+- `exec` is not idempotent. A command over its timeout is killed with everything it started, and `timed_out` is `true`. `stdout` and `stderr` are cut at 1 MiB. A failed exec does not change the VM's state
+- `MAX_LIVE` (default 100) counts `pending`, `starting`, `running` and `stopping`. A replay still works when the service is full
 
 ---
 
@@ -108,619 +103,367 @@ Behaviour:
 
 ### 3.1 The database is the referee
 
-**Duplicates.** Check-then-insert races (two requests both hear "no" and both insert). A `UNIQUE` column makes only one insert win, and the loser is answered with the winner's VM:
+**Duplicates.** Two requests can both see "no such key" and both insert. A `UNIQUE` column lets one insert win, and the loser gets the winner's VM:
 
 ```sql
 idempotency_key TEXT UNIQUE
 ```
 
-**Lost updates.** A boot finishing and a delete can happen at the same moment. If each saved its own copy, the last writer would win and a deleted VM could come back as `running`. Every state change is a **compare-and-set**: it applies only if the row still holds one of the expected states, and says whether it won:
+**Lost updates.** A boot finishing and a delete can happen together. Every state change is a **compare-and-set**: it applies only if the row still holds an expected state, and says whether it won. The history entry and the event row are written in the same statement or transaction, so state, history and events cannot disagree:
 
 ```python
 if not store.transition(vm_id, {State.PENDING}, State.STARTING):
     return                      # deleted before it began
 ```
 
-The history entry is appended inside the same SQL statement, so history and state cannot disagree:
+`POST` reads the final VM back from the database, not from its own copy.
 
-```sql
-UPDATE vms SET state = ?, history = json_insert(history, '$[#]', json(?)) WHERE id = ? AND state IN (...)
-```
+**Double charges.** A VM that reached `running` gets one row in `charges`. The primary key is the VM id, so the database refuses a second row. The row is written in the same transaction as the move out of `running`. Only one caller wins that compare-and-set, so only one writes the charge. A VM that never ran is free.
 
-The database is the only truth: `POST` reads the final VM back from it, not from its own copy.
+- billed seconds: from the `running` entry to the move out of `running`, rounded up, at least 1
+- amount: billed seconds x (vcpus x price per vCPU-second + mem_mib x price per MiB-second), in whole millionths of a currency unit. The prices in `store.py` are placeholders. Money is never a float
+- a service restart ends the `running` VMs it finds. They ran, so they are charged
 
-**Double charges.** A VM that reached `running` has one row in `charges`, and the primary key is the VM id. The database refuses a second row, whatever the code does. The row is written in the same transaction as the move out of `running` (to `stopping` for a delete, to `failed` when the process died or the service restarted). Only one caller wins that compare-and-set, so only one caller writes the charge. If the write fails, the state change is rolled back too. A VM that never reached `running` has no charge: a failed boot, or a delete during the boot, is free.
-
-- billed seconds = seconds from the `running` entry of the history to the move out of `running`, rounded up, at least 1
-- amount = billed seconds x (vcpus x price per vCPU-second + mem_mib x price per MiB-second). The prices are whole numbers in millionths of a currency unit (`PRICE_VCPU_SECOND_MICROS`, `PRICE_MIB_SECOND_MICROS` in `store.py`, placeholders). Money is never a float
-- a service restart ends the `running` VMs it finds (3.4). They ran, so they are charged, with the reason `died`
-
-**Capacity.** The count of occupied VMs and the insert run in one `BEGIN IMMEDIATE` transaction, so two writers cannot both take the last slot, also with several workers on one database file.
+**Capacity.** The count and the insert run in one `BEGIN IMMEDIATE` transaction, so two writers cannot take the last slot.
 
 ### 3.2 Who waits for whom
 
-`BOOTS` and `STOPS` map a VM id to the task doing that work. The database decides who owns the work, and these maps let everyone else wait on the owner's task. A duplicate `POST` waits on the boot. A second `DELETE` waits on the stop. A delete cancels a boot in progress first. Waiters use `asyncio.shield`, so a client that hangs up does not abort the boot.
+`BOOTS` and `STOPS` map a VM id to the task that does the work. The database decides who owns the work. Everyone else waits on that task, through `asyncio.shield`, so a client that hangs up does not abort a boot. A delete cancels a boot in progress first.
 
 ### 3.3 Failures
 
 | situation | result |
 | --- | --- |
 | boot exceeds `BOOT_TIMEOUT` | `failed`, process killed, files removed |
-| firecracker rejects a request, exits early, or the guest never gets ready | `failed`, with firecracker's own message and the console tail |
-| cleanup fails after a failed boot | `failed`, error ends `(cleanup also failed: ...)` so a possible leak is visible |
+| firecracker rejects a request, exits early, or the guest never gets ready | `failed`, with firecracker's message and the console tail |
+| cleanup fails after a failed boot | `failed`, the error ends `(cleanup also failed: ...)` |
 | stop fails | `failed`, `stop failed: ...` |
-| a late boot finishes after a delete | ignored, it cannot revive the VM |
+| a late boot finishes after a delete | ignored |
 
-Any failed or timed-out boot is followed by `driver.stop()`, because a real boot has already made a process and a disk copy by then.
+Every failed boot is followed by `driver.stop()`, because a real boot has already made a process and a disk copy.
 
-### 3.4 Shutdown and restart recovery
+### 3.4 Shutdown, restart and the reconciler
 
-On exit every VM that still holds something on the host is stopped, including ones mid-boot. At startup, any VM not in a final state belongs to a dead process, so what it left behind is removed:
+On exit the service stops every VM that holds something on the host, including ones mid-boot. At startup any VM not in a final state belongs to a dead process:
 
 | found at startup | becomes |
 | --- | --- |
-| `pending`, `starting`, `running` | `failed`, `orphaned by service restart` |
+| `pending`, `starting`, `running` | `failed`, `orphaned by service restart` (kind `orphaned_by_restart`). The service does not take over the VMs of a dead process |
 | `stopping` | `stopped` |
-| cleanup fails | `failed`, error says `cleanup also failed` |
 
-Dead VMs stop counting against capacity.
-
-### 3.4.1 Reconciler
-
-The database says what should exist. The host says what does exist. A background task compares them every `RECONCILE_INTERVAL` seconds and fixes the difference:
+The database says what should exist and the host says what does exist. A background task compares them every `RECONCILE_INTERVAL` seconds:
 
 | found | action |
 | --- | --- |
-| a `running` VM whose process is gone | `running -> failed`, `microVM process died`, files removed |
-| a process or file with no `pending`, `starting`, `running` or `stopping` VM behind it | killed or removed (this also retries a cleanup that failed) |
+| a `running` VM whose process is gone | `failed`, `microVM process died` (kind `process_died`), files removed |
+| a process or file with no active VM behind it | killed or removed. This also retries a failed cleanup |
 
-The state change is a compare-and-set, so a `DELETE` at the same moment wins or loses cleanly. The pass reads the database before the host for the first check, and the host before the database for the second, so a VM that is being created is never taken for a stray. The work folder belongs to the driver: it removes `<id>.sock`, `.ext4`, `.pid` and `.vsock*` files that no active VM owns. It does not remove log files.
+The pass reads the database before the host for the first check and the host before the database for the second, so a VM that is being created is never taken for a stray. The work folder belongs to the driver. The reconciler does not remove log files or the `snapshots` folder.
 
-### 3.4.2 Events, metrics and the dashboard
+### 3.5 Events, metrics, dashboard
 
-Every change of state writes one row to `events` in the same transaction as the change (and the creation of a VM writes the first). If the event cannot be written, the state does not change. So the events of a VM always name the same states as its history, and the dashboard cannot disagree with the VMs.
+Every change of state writes one row to `events`, in the same transaction. A row has the VM, the time, the old and new state, a `note`, and for a boot the `boot_ms` and `phases`. A change to `failed` always has a `kind`: `boot_failed`, `boot_timeout`, `process_died`, `orphaned_by_restart`, `stop_failed`, or `unknown` (a bug in the code that failed the VM).
 
-An event has the VM, the time, the old and the new state, a `note`, and for a boot the `boot_ms` and the `phases`. A change to `failed` always has a `kind`:
+- `/dashboard` refreshes every 2 s: VMs by state, slots, boot time p50/p95/p99/max of the last 1000 boots with the same per phase, failures by kind, the last 20 failures with notes, the charges, the restore queue, and the refused requests by reason. It is read-only, has no login and loads nothing from outside. **Do not expose it.**
+- `/ui` lists live VMs with their address, creates 1 to 20 VMs (each click has its own `Idempotency-Key`, reused for every retry), stops a VM (second click confirms) and opens a terminal. It uses only the API above.
+- `/metrics` has the same numbers: `microvm_vms{state}`, `microvm_failures_total{kind}`, `microvm_transitions_total{to_state}`, `microvm_boot_ms{quantile}`, `microvm_phase_ms{phase}`, charge totals, `microvm_refused_total{reason}`, `microvm_reconciler_fixed_total{kind}` and the restore queue. The refused and reconciler counts live in memory and restart at zero.
 
-| kind | meaning |
-| --- | --- |
-| `boot_failed` | the driver raised an error during the boot |
-| `boot_timeout` | the boot took longer than `BOOT_TIMEOUT` |
-| `process_died` | the reconciler found a running VM without its process |
-| `orphaned_by_restart` | the service restarted while the VM was not finished |
-| `stop_failed` | the cleanup failed while the VM was stopping |
-| `unknown` | a failure without a kind. This is a bug in the code that failed the VM |
+### 3.6 Storage
 
-`/dashboard` shows, and refreshes every 2 seconds: the VMs by state, the slots in use, boot time p50, p95, p99 and max of the last 1000 boots with the same percentiles for each phase, failures by kind (last hour and all time), the last 20 failures with their notes, the charges, and the restore queue. When the service does not answer, the page says so. It is read-only and has no login: do not expose it. The page has no external script or font, and writes server text as text, so a note cannot add markup.
-
-`/ui` is the management page. It lists the live VMs, creates VMs (1 to 20 at a time, each click with its own `Idempotency-Key`, kept for every retry after a `503` or a lost answer), stops a VM (second click confirms), and opens a terminal in a running VM. It uses only the API above. It writes server text as text and loads xterm.js from `/static`, never from another site.
-
-`/metrics` has the same numbers in the Prometheus text format: `microvm_vms{state}`, `microvm_failures_total{kind}`, `microvm_transitions_total{to_state}`, `microvm_boot_ms{quantile}`, `microvm_phase_ms{phase}`, the charge totals, `microvm_refused_total{reason}`, `microvm_reconciler_fixed_total{kind}` and the restore queue. The refused and reconciler counts are kept in memory and restart at zero with the service. Everything else comes from the database.
-
-### 3.5 Storage
-
-Three tables: `vms` (one row per VM, with its history as JSON), `charges` (one row per VM that ran) and `events` (one row per change of state). The code uses plain SQL and compare-and-set only, so a move to Postgres changes the connection layer and the JSON functions, not the rules.
-
-SQLite in WAL mode with `synchronous=NORMAL`: no wait for the disk on every commit. A power cut can lose the last few transactions but cannot corrupt the file. `GET /vms` uses keyset pagination on `rowid`, so pages have no gaps or repeats even while rows are inserted.
+Three tables: `vms` (history as JSON), `charges`, `events`. The code uses plain SQL and compare-and-set only, so Postgres would change the connection layer and the JSON functions, not the rules. SQLite runs in WAL mode with `synchronous=NORMAL`: a power cut can lose the last few transactions but cannot corrupt the file. `GET /vms` uses keyset pagination on `rowid`.
 
 ---
 
 ## 4. The real driver
 
-`firecracker_driver.py` boots one VM like this, and times each step:
+`firecracker_driver.py` boots one VM in these timed phases:
 
 | phase | what happens |
 | --- | --- |
-| `copy_disk` | copy the base rootfs to `<workdir>/<id>.ext4`. Every VM needs its own writable disk |
+| `copy_disk` | copy the base image to `<workdir>/<id>.ext4` |
 | `spawn` | start `firecracker --api-sock <workdir>/<id>.sock` in its own session, write `<id>.pid` |
-| `socket` | wait for the API socket to appear |
-| `configure` | `PUT /machine-config`, `/boot-source`, `/drives/rootfs`. Each answers `204`, anything else raises with firecracker's message |
-| `instance_start` | `PUT /actions {"action_type": "InstanceStart"}` |
-| `guest_ready` | wait until the guest console prints the ready marker |
+| `socket` | wait for the API socket |
+| `configure` | `PUT /machine-config`, `/boot-source`, `/drives/rootfs`, and `/vsock`, `/network-interfaces/eth0` when on |
+| `instance_start` | `PUT /actions` |
+| `guest_ready` | wait for the ready marker on the guest console |
+| `network` | send the guest its address (4.3), only when the network is on |
 
-With `MICROVM_VSOCK=1`, `configure` also sends `PUT /vsock` (`guest_cid` 3, `uds_path` `<workdir>/<id>.vsock`).
+**Readiness.** A reader task drains the console for the VM's whole life and searches a rolling 8 KB buffer for the marker, because text arrives in pieces of any size.
 
-**Readiness.** The only signal from the guest is its serial console, which firecracker writes to its stdout. A reader task drains that pipe for the VM's whole life and searches a rolling 8 KB buffer for the marker, because text arrives in pieces of any size, even one character at a time.
+**Stop.** SIGTERM, then SIGKILL, then the socket, disk, pid, `.net` and log files are removed. After a crash a new driver finds the old process from the pid file, or by searching `/proc`, and checks that its command line names that VM's socket, so a recycled pid is never killed.
 
-**Stop.** SIGTERM, then SIGKILL, then the socket, disk, pid file and log are removed. If the service itself crashed, a new driver finds the old process from the pid file (or by searching `/proc`) and checks that its command line names that VM's socket before killing it, so a recycled pid is never killed.
+**Exec.** The guest's vsock device is a unix socket on the host. `exec()` connects to `<id>.vsock`, sends `CONNECT 5000`, then one JSON line `{"cmd", "timeout"}`, and reads one JSON line back. In the guest, `agent.py` runs `sh -c <cmd>` in its own process group, cuts each stream at 1 MiB, and serves connections in threads. The exit code is `128 + signal` for a killed command. The agent is PID 1 and prints the ready marker only when it listens. `MAX_CONCURRENT_EXEC` commands run at once over all VMs. `MAX_EXEC_WAITING` more wait, and a full line gets `503`.
 
-**Exec.** Firecracker exposes the guest's vsock device as a unix socket on the host. `exec()` connects to `<id>.vsock`, sends `CONNECT 5000` (the agent's port), then one JSON line `{"cmd", "timeout"}` and reads one JSON line back: `{exit_code, stdout, stderr, timed_out}`. One connection serves one command. In the guest, `agent.py` runs `sh -c <cmd>` in its own process group (so a timeout kills everything the command started), cuts each stream at 1 MiB, and handles connections in parallel threads. The exit code is `128 + signal` if the command was killed. The agent is PID 1 (`init` ends with `exec python3 /agent.py`), so if it crashes the VM exits instead of lingering without a way in. It prints the ready marker only once it is listening, so a `running` VM can run commands.
+**VM ids** become file names and must match `^[A-Za-z0-9_-]{1,64}$`.
 
-**VM ids** become part of file names, so they must match `^[A-Za-z0-9_-]{1,64}$`. This stops an id from escaping the work directory.
+**Snapshots.** With `MICROVM_SNAPSHOT_SIZES=1x128` a VM of that size is restored, not booted. Other sizes boot cold.
+
+- *Build.* At startup the driver boots one VM, waits for its agent, pauses it and saves state, memory and disk to `<workdir>/snapshots/<key>/`. The `ready` file is written last. A folder without it is built again. If the build fails, the size boots cold.
+- *Key.* A hash of the Firecracker version, kernel and image (path, size, mtime), boot arguments, ready marker, size, and whether the network is on. Old folders stay on disk.
+- *Restore.* `copy_disk`, start Firecracker, `PUT /snapshot/load` paused with `vsock_override` (and `network_overrides`), `PATCH /drives/rootfs` to the VM's own disk, resume. Firecracker 1.18 rejects `drive_overrides`. The VM is ready when its agent answers, because a restored VM prints nothing.
+- *Limit.* `MICROVM_RESTORE_CONCURRENCY` restores run and the others wait in `queue`. A burst of restores is slower per VM than the same restores in turn (7.4). `boot_ms` includes the wait.
+- *Overload.* The service counts boots it has accepted. When that reaches `MICROVM_RESTORE_CONCURRENCY` + `MICROVM_RESTORE_QUEUE`, `POST /vms` for a size with a snapshot returns `503` before it stores the request, so the key stays free. A count inside the driver does not work: it moves only when a boot task reaches the queue, and 100 requests that arrive together are all accepted first. A load test found this: the queue grew to 97 and the last VMs timed out at `BOOT_TIMEOUT`.
 
 ### 4.1 Shell
 
-A shell is a second mode of the same vsock port. `shell()` connects as `exec()` does, then sends the line `{"shell": {"cols": 80, "rows": 24}}` and waits for `{"shell": "ok"}`. After that both sides send frames until the shell ends. A frame is one type byte, a 4-byte big-endian length and the payload. The host sends `DATA` (input) and `RESIZE` (cols and rows as two 16-bit numbers). The agent sends `DATA` (output) and `EXIT` (the exit code as a signed 32-bit number). Frames carry resize in-band because a raw byte stream cannot.
+A shell is a second mode of the vsock port. The host sends `{"shell": {"cols": 80, "rows": 24}}` and waits for `{"shell": "ok"}`. After that both sides send frames: one type byte, a 4-byte big-endian length, the payload. The host sends `DATA` and `RESIZE`. The agent sends `DATA` and `EXIT`. The agent opens a pseudo-terminal and starts `sh -l` as session leader with that terminal, so Ctrl-C reaches the foreground job and `vim` and `top` work. When the host closes the connection, the agent sends `SIGHUP` and kills every process of the session, background jobs included.
 
-In the guest, the agent opens a pseudo-terminal, starts `sh -l` in its own session with the terminal as its controlling terminal, and runs one `select` loop over the connection and the terminal. So Ctrl-C reaches the foreground job, and programs such as `vim` and `top` get a real terminal (`TERM=xterm-256color`). When the host closes the connection, the agent sends the shell `SIGHUP` and then kills every process of its session, including jobs started with `&` (they have their own process group, so the group alone would miss them).
-
-`shell.py` is the WebSocket side. It copies bytes both ways and closes the shell when the browser leaves, the shell exits, the VM ends the connection, or nothing has moved for `SHELL_IDLE_SECONDS`. It refuses an unknown VM, a VM that is not `running`, and a fifth shell on one VM, and it says why in an `{"error"}` message. A WebSocket from a page of another origin is refused before it is accepted, because browsers do not apply the same-origin rule to WebSockets. At shutdown the shells close first, then the VMs. A shell is not a state of a VM, so it writes no event. It writes a log line when it opens and when it closes. Billing is not affected: a VM is charged while it is `running`.
-
-The terminal in the page is xterm.js 5.5.0 with its fit addon. The service serves the three files from `static/` itself. Put them there once:
-
-```
-mkdir -p static && cd static
-curl -LO https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js
-curl -LO https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css
-curl -LO https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js
-```
-
-The image needs the new agent: rebuild it with `guest/build.sh` after any change to `guest/agent.py`.
+`shell.py` is the WebSocket side. It closes the shell when the browser leaves, the shell exits, the VM ends the connection, or nothing moves for `SHELL_IDLE_SECONDS`. It refuses an unknown or non-`running` VM, a fifth shell on one VM, and a page from another origin (browsers do not apply the same-origin rule to WebSockets). A shell is not a state, so it writes no event. Billing is not affected. Rebuild the image with `guest/build.sh` after any change to `guest/agent.py`.
 
 ### 4.2 Configuration
 
-Read from the environment of the shell that starts uvicorn. They live in `env.sh` and get `source`d every time, because exports are lost in a new terminal.
+Read from the environment of the shell that starts uvicorn.
 
 | env var | default | meaning |
 | --- | --- | --- |
 | `MICROVM_DRIVER` | fake | `firecracker` for real VMs |
 | `FIRECRACKER_BIN` | `firecracker` | full path of the binary |
-| `MICROVM_KERNEL` | required | the `vmlinux` file |
-| `MICROVM_ROOTFS` | required | the base disk, copied for every VM |
-| `MICROVM_WORKDIR` | `/tmp/microvm` | per-VM files. Must be on real disk, not a RAM disk |
+| `MICROVM_KERNEL`, `MICROVM_ROOTFS` | required | the `vmlinux` file and the base disk |
+| `MICROVM_WORKDIR` | `/tmp/microvm` | per-VM files. Use a real disk, not a RAM disk |
 | `MICROVM_BOOT_ARGS` | `keep_bootcon console=ttyS0 reboot=k panic=1` | kernel arguments |
-| `MICROVM_READY_MARKER` | `microvm-ready` with `MICROVM_VSOCK=1`, else `login:` | console text meaning the guest is up. The agent image prints `microvm-ready` |
-| `MICROVM_READY_TIMEOUT` | `10` | seconds to wait for the marker |
-| `MICROVM_WAIT_FOR` | `console` | `started` returns as soon as `InstanceStart` is accepted |
-| `MICROVM_DISK` | `copy` | `cp` uses a sparse `cp`. Use it with snapshots: the copy of every VM and of the base disk then takes far less space |
+| `MICROVM_READY_MARKER` | `microvm-ready` with vsock, else `login:` | console text that means the guest is up |
+| `MICROVM_READY_TIMEOUT`, `BOOT_TIMEOUT` | `10`, `5` | seconds. `BOOT_TIMEOUT` must be higher and includes the restore queue |
+| `MICROVM_WAIT_FOR` | `console` | `started` returns once `InstanceStart` is accepted |
+| `MICROVM_DISK` | `copy` | `cp` makes sparse copies. Use it with snapshots |
 | `MICROVM_KEEP_LOGS` | `0` | `1` keeps each VM's console in `<workdir>/<id>.log` |
-| `MICROVM_VSOCK` | `0` | `1` adds a vsock device to every VM. Needed for `exec`, with an image built by `guest/build.sh` |
-| `MICROVM_SNAPSHOT_SIZES` | empty | sizes that start from a snapshot, as `<vcpus>x<mem_mib>`, for example `1x128`. Empty means every VM boots cold. Needs `MICROVM_VSOCK=1` and the agent image |
-| `MICROVM_RESTORE_CONCURRENCY` | `3` | restores that run at the same time. The others wait |
-| `MICROVM_RESTORE_QUEUE` | `32` | restores allowed to wait. When `MICROVM_RESTORE_CONCURRENCY` + this many VMs are starting, `POST /vms` returns 503 with `Retry-After: 1` |
-| `BOOT_TIMEOUT` | `5` | service-side limit in seconds. Must be above the ready timeout |
-| `MAX_LIVE` | `100` | VMs allowed at once |
-| `MICROVM_NET` | `0` | `1` gives every VM a network interface (4.3). Needs `MICROVM_VSOCK=1` and `sudo net/setup.sh` |
-| `MICROVM_NET_BRIDGE`, `MICROVM_NET_TAP_PREFIX` | `mvmbr0`, `mvmtap` | names of the bridge and of the taps. `net/setup.sh` reads the same variables |
-| `MICROVM_NET_POOL` | `128` | taps in the pool: the most VMs with a network at once |
-| `MICROVM_NET_SUBNET` | `10.20.0.0/24` | the VMs' network. The gateway is its first address, the VMs start at the tenth |
-| `MICROVM_NET_DNS` | `1.1.1.1 8.8.8.8` | name servers written into each guest |
-| `MAX_CONCURRENT_EXEC` | `6` | commands that run at once, over all VMs. Set it to the host CPU count. The others wait |
-| `MAX_EXEC_WAITING` | `256` | commands allowed to wait. Beyond that `POST /vms/{id}/exec` returns 503 with `Retry-After: 1` |
-| `SHELL_MAX_PER_VM` | `4` | shells open on one VM at once |
-| `SHELL_IDLE_SECONDS` | `900` | a shell with no input and no output for this long is closed |
-| `RECONCILE_INTERVAL` | `5` | seconds between reconciler passes. `0` turns it off |
+| `MICROVM_VSOCK` | `0` | `1` adds the vsock device. Needed for `exec`, shells and the network |
+| `MICROVM_SNAPSHOT_SIZES` | empty | sizes to restore, as `<vcpus>x<mem_mib>`, for example `1x128` |
+| `MICROVM_RESTORE_CONCURRENCY`, `MICROVM_RESTORE_QUEUE` | `3`, `32` | restores that run, restores that may wait |
+| `MAX_LIVE` | `100` | VMs at once |
+| `MAX_CONCURRENT_EXEC`, `MAX_EXEC_WAITING` | `6`, `256` | commands that run, commands that may wait |
+| `SHELL_MAX_PER_VM`, `SHELL_IDLE_SECONDS` | `4`, `900` | shells per VM, idle limit |
+| `MICROVM_NET` | `0` | `1` gives every VM a network interface (4.3) |
+| `MICROVM_NET_BRIDGE`, `MICROVM_NET_TAP_PREFIX`, `MICROVM_NET_POOL`, `MICROVM_NET_SUBNET`, `MICROVM_NET_DNS` | `mvmbr0`, `mvmtap`, `128`, `10.20.0.0/24`, `1.1.1.1 8.8.8.8` | `net/setup.sh` reads the same variables |
+| `RECONCILE_INTERVAL` | `5` | seconds between passes. `0` turns it off |
 | `MICROVM_DB` | `microvm.db` | sqlite file |
 | `FAKE_LATENCY`, `FAKE_FAIL_RATE` | `0.05`, `0` | fake driver boot time and failure fraction |
 
-Values used for the measurements below: ready timeout `30`, `BOOT_TIMEOUT` `40`, minimal image, `MICROVM_READY_MARKER=microvm-ready`, `MICROVM_BOOT_ARGS="console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init"`.
+Values used for the measurements: ready timeout `30`, `BOOT_TIMEOUT` `40`, `MICROVM_DISK=cp`, `MICROVM_BOOT_ARGS="console=ttyS0 reboot=k panic=1 quiet loglevel=0 init=/init"`.
 
 ### 4.3 Network
 
-With `MICROVM_NET=1` every VM has one network interface, `eth0`. The VMs share one bridge on the host and reach each other, the host's gateway address (ping only) and the internet.
+With `MICROVM_NET=1` every VM has one interface, `eth0`, on a shared bridge. VMs reach each other, ping the host's gateway address and reach the internet.
 
 ```
 VM eth0 -- tap (mvmtapN) -- bridge mvmbr0 (10.20.0.1) -- host -- NAT -- internet
 ```
 
-**Pool.** `sudo net/setup.sh` makes the bridge, `MICROVM_NET_POOL` taps owned by the user who ran `sudo`, the forwarding setting and the firewall rules. It is safe to run again. The service takes a tap from the pool for each VM and gives it back at `stop`, so it needs no root. The taps, the bridge and the rules do not survive a reboot: `deploy/microvm-net.service` runs the script at boot. `net/teardown.sh` removes everything.
+- **Pool.** `sudo net/setup.sh` makes the bridge, `MICROVM_NET_POOL` taps owned by the user who ran `sudo`, forwarding and the firewall. It is safe to repeat. The service takes a tap per VM and gives it back at `stop`, so it needs no root. Taps, bridge and rules vanish at reboot: `deploy/microvm-net.service` re-runs the script. `net/teardown.sh` removes everything.
+- **Address.** The tap index decides the tap name, the address (`10.20.0.10` + index) and the MAC. A reused tap keeps its address, so no stale ARP entry exists. The driver writes the index to `<workdir>/<id>.net`. A new service reads these files back, and the reconciler treats a leftover one as a stray.
+- **Guest setup.** After the guest is ready, the driver sends one shell script through the agent. It sets MAC, address, route, `/etc/resolv.conf` and the host name (the VM id). The agent does not change. The image needs `ip` (Alpine has it).
+- **Snapshots.** The snapshot is taken from a VM with an unconfigured `eth0`. Each clone gets its own tap through `network_overrides` and then the same script.
 
-**Address.** The index of the tap decides everything about a VM: the tap name, the address (`10.20.0.10` plus the index) and the MAC (`02:fc:00:00:xx:xx`). A tap always has the same address and MAC, so a VM that takes over a tap meets no stale ARP entry. The driver writes the index to `<workdir>/<id>.net`. A new service reads these files back, and `stop` on a VM of the old service frees its tap. The reconciler sees a leftover `.net` file as a stray VM.
-
-**Guest setup.** After the VM is ready, the driver sends one shell script to the agent. It sets the MAC, the address, the default route, `/etc/resolv.conf` and the host name (the VM id). The agent does not change, and the image only needs `ip`, which Alpine has. The boot phase `network` shows how long this took.
-
-**Snapshots.** The snapshot is taken from a VM that has an `eth0` with no address. A restored VM gets its own tap through `network_overrides` of the snapshot load, and then the same script. Switching `MICROVM_NET` on or off builds a new snapshot.
-
-**Rules** (`nft`, table `inet microvm`, in the order they apply):
-
-| traffic | result |
+| traffic (`nft` table `inet microvm`) | result |
 | --- | --- |
 | VM to VM | allowed |
 | VM to the host: ping of the gateway | allowed |
-| VM to the host: anything else | dropped. A guest cannot reach the service's port 8000, which has no login |
+| VM to the host: anything else | dropped. A guest cannot reach the service's port 8000 |
 | VM to private ranges (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `127/8`, multicast) | dropped. A guest cannot reach the LAN |
 | VM to the internet | allowed, with NAT |
-| a packet that is not from the VMs' subnet, or any IPv6 | dropped |
-| a new connection from outside to a VM | dropped. Only answers to the VM's own connections come in |
+| a packet not from the VM subnet, any IPv6 | dropped |
+| a new connection from outside to a VM | dropped |
 
-The API shows `net` for a `running` VM: `{"ip", "mac", "gateway", "tap", "dns"}`. A VM from a service that has no network has no `net`.
-
-If `ufw` is active, its forward policy drops the VMs' traffic before the rules above can accept it. Allow it with `sudo ufw route allow in on mvmbr0`.
+If `ufw` is on, allow the bridge: `sudo ufw route allow in on mvmbr0`. The image has no SSH server. Use `exec` or the terminal. A machine on the LAN cannot reach a VM, only the host can.
 
 ---
 
-## 5. Host and guest setup
+## 5. Setup
 
-### 5.1 Host
+**Host.** Firecracker needs `/dev/kvm` and a user in the `kvm` group (`sudo usermod -aG kvm $USER`, log in again).
 
-Firecracker needs `/dev/kvm`. On Apple Silicon this works inside a UTM VM created with **Apple Virtualization** (Virtualize, Linux, tick _Use Apple Virtualization_, Ubuntu Server 24.04 **arm64**), which needs an M3 or newer chip and macOS 15 or newer.
+- *x86_64 Linux* (native KVM): `setup_x86_linux.md` has every step. `systemd-detect-virt` must print `none`.
+- *Apple Silicon:* a UTM VM with Apple Virtualization (Ubuntu Server 24.04 arm64), M3 or newer, macOS 15 or newer. `dmesg | grep -iE 'EL2|EL1'` must show `All CPU(s) started at EL2` and `Hyp nVHE mode initialized`. With `EL1` and `HYP mode not available`, nested virtualization is off.
 
-```bash
-sudo dmesg | grep -iE 'kvm|EL2|EL1'
-ls -l /dev/kvm
-```
+**Files.** Firecracker's CI publishes a kernel and an Ubuntu image for each architecture (`.../firecracker-ci/20261209-90f750c9a2cf-0/<arch>/`, `vmlinux-6.1.188`). The kernel needs `CONFIG_VIRTIO_VSOCKETS`, `VSOCKETS`, `UNIX98_PTYS`, `DEVPTS_FS`, `EXT4_FS`, `VIRTIO_BLK` and, for the network, `VIRTIO_NET`, all `=y`. The Ubuntu image takes 6 to 10 s to boot (7.1), so the service uses the agent image.
 
-| dmesg says | meaning |
-| --- | --- |
-| `All CPU(s) started at EL2` + `Hyp nVHE mode initialized successfully` | working, `/dev/kvm` exists |
-| `All CPU(s) started at EL1` + `HYP mode not available` | nested virtualization is off (QEMU backend, or an M1/M2 chip) |
+**Agent image.** `sudo guest/build.sh ~/agent.ext4` downloads a pinned Alpine root filesystem for `uname -m` (checksum verified), installs `python3` in a chroot, adds `guest/agent.py` and `guest/init.sh`, and writes a 128 MB ext4 file. It needs root and network. `quiet loglevel=0` in the boot arguments matters: kernel messages on the serial console cost a third of the Ubuntu boot time.
 
-The user running firecracker needs access to `/dev/kvm`. Add it to the `kvm` group (`sudo usermod -aG kvm $USER`, then log in again). Access that comes only from a console session's ACL disappears when that session ends.
-
-```bash
-sudo apt-get install -y curl jq squashfs-tools e2fsprogs
-# firecracker binary for this architecture
-ARCH="$(uname -m)"; release_url="https://github.com/firecracker-microvm/firecracker/releases"
-latest=$(basename $(curl -fsSLI -o /dev/null -w %{url_effective} ${release_url}/latest))
-curl -L ${release_url}/download/${latest}/firecracker-${latest}-${ARCH}.tgz | tar -xz
-mv release-${latest}-${ARCH}/firecracker-${latest}-${ARCH} firecracker
-```
-
-### 5.2 Guest images
-
-A microVM needs a kernel (`vmlinux`) and a root disk (ext4). Firecracker's CI publishes both:
-
-```bash
-BASE=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261209-90f750c9a2cf-0/aarch64
-curl -fLO $BASE/vmlinux-6.1.188
-curl -fLO $BASE/ubuntu-24.04.squashfs
-```
-
-The squashfs is read-only, so it is converted to ext4:
-
-```bash
-sudo unsquashfs -d squashfs-root ubuntu-24.04.squashfs
-sudo chown -R root:root squashfs-root
-truncate -s 1G ubuntu-24.04.ext4
-sudo mkfs.ext4 -d squashfs-root -F ubuntu-24.04.ext4
-```
-
-**Minimal image (no agent).** The full Ubuntu image starts systemd and takes seconds. The minimal image holds a static `busybox` and one script, `/init`, run by the kernel through `init=/init`:
-
-```sh
-#!/bin/sh
-mount -t proc proc /proc
-mount -t sysfs sys /sys
-mount -t devtmpfs dev /dev 2>/dev/null
-exec </dev/console >/dev/console 2>&1
-echo "microvm-ready"
-while true; do sleep 1000; done
-```
-
-The sleep loop is required: if `/init` exits, the kernel panics. The `mount: devtmpfs ... busy` message is harmless. It is built without root from a folder holding `busybox` and `init`:
-
-```bash
-truncate -s 64M ~/minimal.ext4
-mkfs.ext4 -F -q -d ~/rootfs-min -E root_owner=0:0 ~/minimal.ext4
-```
-
-**Agent image.** `guest/build.sh` builds the image from a recipe: it downloads a pinned Alpine Linux root filesystem (version in `ALPINE`, checksum verified), installs `python3` into it with `apk` inside a chroot, adds `guest/agent.py` and `guest/init.sh`, and writes an ext4 file. It needs root for the chroot and network for the downloads:
-
-```bash
-sudo guest/build.sh ~/agent.ext4        # about 128 MB image, SIZE_MB changes it
-```
-
-`guest/init.sh` mounts the pseudo filesystems and starts the agent. The kernel must have vsock built in (`CONFIG_VIRTIO_VSOCKETS=y`): `strings vmlinux-6.1.188 | grep -i vsock` shows `af_vsock` and `virtio_transport` if it does. Then:
-
-```bash
-export MICROVM_ROOTFS=~/agent.ext4 MICROVM_VSOCK=1 MICROVM_READY_MARKER=microvm-ready
-curl -X POST localhost:8000/vms/<id>/exec -H 'content-type: application/json' -d '{"cmd": "cat /etc/os-release; uname -r"}'
-```
-
-`quiet loglevel=0` in the boot arguments matters: printing kernel messages over the serial console cost a third of the Ubuntu boot time.
-
-### 5.3 Running
+**Run.**
 
 ```bash
 uv sync
-source env.sh
+source env.sh          # or ~/env.microvm.sh: MICROVM_DRIVER, FIRECRACKER_BIN, MICROVM_KERNEL, MICROVM_ROOTFS, ...
 uv run uvicorn main:app --port 8000
 curl -X POST localhost:8000/vms -H 'Idempotency-Key: demo-1' -H 'content-type: application/json' -d '{"vcpus":1,"mem_mib":128}'
 ```
 
-If `boot_ms` is around 50 and there is no `boot phases` note, the service is running on the fake driver: `MICROVM_DRIVER` was not exported in that shell.
+If `boot_ms` is about 50 and there is no `boot phases` note, the fake driver is running: `MICROVM_DRIVER` was not exported in that shell. For the network, run `sudo net/setup.sh` once and set `MICROVM_NET=1`.
 
 ---
 
 ## 6. Testing
 
 ```bash
-uv run pytest                                # 83 tests without KVM in about 10 seconds. With `/dev/kvm` and the agent image settings, the real-VM tests run too
-MILLION_N=20000 uv run pytest -m slow -s     # rehearsal
-uv run pytest -m slow -s                     # one million VM lifecycles
+uv run pytest                                # real-VM tests run when /dev/kvm and the settings exist
+MILLION_N=20000 uv run pytest -m slow -s     # rehearsal; without MILLION_N one million VM lifecycles
+RUN_CHAOS=1 LOAD_VMS=100 uv run pytest -m slow tests/test_load.py -s --basetemp=$HOME/pt
 ```
 
-**Continuous integration.** `.github/workflows/ci.yml` runs `uv run pytest` on every push to `main` and on every pull request, on an x64 and an Arm runner. The runners have no agent image and no `RUN_CHAOS`, so the real-VM tests, the chaos tests and the monkey skip themselves. The VM tests run on the Ubuntu VM before a merge.
+On the Dell (KVM, agent image, network on) `uv run pytest` gives 264 passed and 12 skipped in 80 s. Without KVM about 230 tests run in 25 s and the real-VM ones skip. **CI** (`.github/workflows/ci.yml`) runs `uv run pytest` on every push to `main` and pull request, on x64 and arm runners. They have no KVM, so only the tests without VMs run.
 
 | file | covers |
 | --- | --- |
-| `test_service.py` | create, get, list, validation, duplicate storms (one VM and one boot per key), a duplicate arriving mid-boot, key reuse with a different body, failure replay, restart, the database rejecting duplicate keys |
-| `test_failures.py` | hung boots, failed boots, failed cleanup, a late boot after a failure, no leaks under mixed success, failure and hangs |
-| `test_lifecycle.py` | delete (idempotent, concurrent, mid-boot, racing the end of a boot), capacity under a race, shutdown, recovery |
-| `test_firecracker.py` | the real driver against the fake binary: a failure at each request, missing kernel or binary, early exit, missing socket, silent guest, cancelled boot, orphans with and without a pid file, recycled pid, console text arriving one character at a time, then POST, GET and DELETE through the service with a real process behind it |
-| `test_exec.py` | the endpoint's rules (404, 409, 422, 502) against the fake driver, then **real microVMs** (skipped without `/dev/kvm` and the agent image settings): output and exit codes, that it is the guest and not the host, a timeout killing the whole process group, the 1 MiB cap, parallel commands, two VMs not sharing a disk, files removed on stop, and a full POST, exec, DELETE through the service |
-| `test_billing.py` | the charge rules against the fake driver: one charge per VM that ran, a started second billed, fifty concurrent deletes, a failed boot and a delete during boot free, a dead VM and a restart charged once, the charge and the state change rolling back together, the database refusing a second row, twenty threads racing for one charge, paging and summary |
-| `test_events.py` | the event of every state change and its kind for each way to fail, the event and the state change rolling back together, paging and filters, percentiles, the dashboard numbers against `/stats`, the window, the refused and reconciler counters, the format of `/metrics` line by line, and that the page has no external address and never writes server text as HTML |
-| `test_ui.py` | the state filter of `GET /vms`, the static files, and that the management page has no external address, never writes server text as HTML, makes its key without `randomUUID` (which needs HTTPS), and, when `node` is installed, that its script has no syntax error and works against a fake terminal and WebSocket (`ui_check.js`) |
-| `test_shell_agent.py` | the guest agent's shell on the host with a real pseudo-terminal: input and output, the exit code, the first size and a resize, Ctrl-C, input in single bytes, 3 MB of output, the shell and its jobs ending when the host leaves, a bad frame, and an ordinary command on the same agent |
-| `test_shell_bridge.py` | `shell.py` with the real agent behind a socket pair: input, output, size, bad messages, exit, a browser or a VM leaving, the idle limit, the origin check, the reasons for a refusal, the limit per VM and shutdown |
-| `test_admission.py` | the limit on starting VMs (a burst of 40 requests lets exactly 10 in, and a refused key works later) and the limit on concurrent commands: at most N run, the rest wait, a full line is refused, a slot is freed after an error or a cancel, and the endpoint answers 503 with a counter. `test_exec.py` also checks it with real commands in a real VM |
-| `test_network.py` | no root and no VM: the addresses, the tap pool and how a new service reads it back, the guest script (run with stand-ins for `ip`), the order of the firewall rules and `nft -c` on them, the driver's tap bookkeeping, and the `net` field of the API |
-| `test_network_vms.py` | real VMs (needs `sudo net/setup.sh` and `MICROVM_NET=1`): each VM has its own address, MAC and name, VMs ping and connect to each other, a guest cannot reach the host or the LAN, a guest reaches the internet and resolves names, a stopped VM's tap is used again, restored clones get their own address, and an empty pool says what to do. A tap that a leftover Firecracker holds fails the test run at the start, with the names of the taps. Set `MICROVM_LAN_PROBE=<address>:<port>` to a listener on another machine of the LAN (for example `python3 -m http.server 8140`) to check that a guest cannot reach it |
-| `test_shell.py` | the shell through real uvicorn and a real VM (needs `websockets`, the new agent image): output, resize, Ctrl-C, the shell ending in the guest when the browser leaves, a deleted VM, an unknown VM, a page from another origin |
-| `test_restore.py` | start from a snapshot, against real VMs: speed, isolation, parallel restores, cleanup, one build. The 503 rule runs without a VM |
-| `test_chaos.py` | faults from outside, against real VMs (run with `RUN_CHAOS=1` and the 128 MB agent image): the service killed with `kill -9` mid-boot and restarted, Firecracker killed during boot, a full disk during the copy, Firecracker killed while running, a healthy VM left alone, a stray process killed. Each test checks the host for leaks afterwards |
-| `test_monkey.py` | a seeded random mix of creates, replays, deletes, execs, process kills and service kills. At the end it checks the host, the history, that every running VM answers, that every VM that ran has exactly one charge, and that the events of every VM match its history |
-| `test_load.py` | the load test (6.1). `-m slow`, real VMs, `RUN_CHAOS=1` |
-| `test_load_helpers.py` | the checks of the load test, without VMs: the client that retries a 503, and the audit, which must see each kind of damage that the tests do to a good database |
-| `test_million.py` | one million create-and-delete cycles |
+| `test_service.py` | create, get, list, validation, duplicate storms, a duplicate mid-boot, key reuse, failure replay, restart |
+| `test_failures.py`, `test_lifecycle.py` | hung and failed boots, failed cleanup, late boots, no leaks, delete (idempotent, concurrent, mid-boot), capacity races, shutdown, recovery |
+| `test_billing.py` | one charge per VM that ran, fifty concurrent deletes, a failed boot free, charge and state rolling back together, the database refusing a second row |
+| `test_events.py` | an event and a kind for every change of state, paging, percentiles, dashboard against `/stats`, `/metrics` line by line, no external address or HTML injection in the page |
+| `test_firecracker.py` | the real driver against the fake binary: a failure at each request, early exit, silent guest, cancelled boot, orphans, recycled pid |
+| `test_exec.py` | the endpoint's rules, then real VMs: output, exit codes, timeout kills the process group, 1 MiB cap, parallel commands, separate disks, files removed on stop, the exec gate, the hint for an image without the agent |
+| `test_shell_agent.py`, `test_shell_bridge.py`, `test_shell.py` | the agent's shell with a real pty, the WebSocket bridge, and the whole path through uvicorn and a real VM |
+| `test_ui.py`, `ui_check.js` | the management page: no external address, no HTML injection, the script runs against a fake terminal (needs `node`) |
+| `test_admission.py` | the exec line (at most N run, a full line is refused, a slot is freed after an error), and the limit on starting VMs (a burst of 40 lets exactly 10 in) |
+| `test_restore.py` | restore against real VMs: speed, isolation, parallel restores, cleanup, one build |
+| `test_network.py` | no root and no VM: addresses, the tap pool, the guest script, the order of the firewall rules and `nft -c`, tap bookkeeping, the busy-tap check |
+| `test_network_vms.py` | real VMs: own address and name, VM to VM, a guest cannot reach the host or the LAN, internet and DNS, tap reuse, restored clones, an empty pool. A busy tap fails the run at the start. `MICROVM_LAN_PROBE=<lan host>:<port>` checks a real LAN listener |
+| `test_chaos.py`, `test_monkey.py` | faults against real VMs (`RUN_CHAOS=1`): `kill -9` of the service mid-boot, Firecracker killed, a full disk, a seeded random mix of creates, deletes, execs and kills. Each checks the host for leaks |
+| `test_load.py`, `test_load_helpers.py`, `test_million.py` | the load test, its checks without VMs, and one million create-delete cycles |
 
-`fake_firecracker.py` creates the socket, answers the same requests, rejects what the real one rejects and prints a boot log ending in a login prompt. Its mode is set with `FAKE_FC_MODE`: `ok`, `fail:<path>`, `exit_early`, `no_socket`, `no_ready`, `slow_chars`, `slow_api:<ms>`. The driver's own code (spawning, sockets, HTTP, disk copies, killing) runs for real, only the hypervisor is fake. The tests build their own launcher script for it, so they do not depend on the executable bit.
-
-The tests were checked by breaking the code on purpose: removing cleanup, the timeout, the compare-and-set, the capacity check or the process kill each made the matching tests fail.
-
----
+The tests were checked by breaking the code on purpose: removing cleanup, the timeout, the compare-and-set, the capacity check, the admission check or the process kill each made tests fail.
 
 ### 6.1 Load test
 
-`tests/test_load.py` starts the real service with snapshots and puts `LOAD_VMS` (default 100) real VMs through these phases:
+`tests/test_load.py` starts the real service with snapshots and puts `LOAD_VMS` (default 100) VMs through these phases:
 
 | phase | what happens | what it proves |
 | --- | --- | --- |
-| ramp | N clients create N VMs at once | the queue and the 503 answers work: clients retry with the same key and all N VMs start |
-| liveness | every VM runs a command that writes its own id to the same file and reads it back | each VM answers, and no two VMs share a disk |
-| probe | one VM at a time runs a command, then all VMs run one again at once | nothing is asserted. It separates a slow first command from slowness caused by many VMs working together (`probe` in the JSON) |
-| flush | every VM runs `sync` at the same time | nothing is asserted. The report shows how long a flush takes when many VMs write at once (`flush` in the JSON) |
-| duplicates | 30 keys sent again, four at a time, then one key with another body | the same VM comes back every time, no new VM, `409` for the other body |
-| kills | 10% of the Firecracker processes get `kill -9` | the reconciler fails them as `process_died`, replacements start |
-| churn | 20% of the VMs are deleted by three callers each while as many are created | deletes are idempotent, freed slots are reused |
-| crash | the service gets `kill -9` in the middle of a wave of creates, then restarts | no microVM or file is left, every VM that ran is charged |
-| again | N VMs after the restart, then `SIGTERM` | the service works after recovery and the shutdown stops every VM |
-| audit | the database file is read again, without the service | see below |
+| ramp | N clients create N VMs at once | the 503 line works: clients retry with the same key and all N start |
+| liveness, probe, flush | every VM runs a command, one at a time then all at once, then `sync` | each VM answers on its own disk. The probe and flush only measure |
+| duplicates | 30 keys sent again, then one key with another body | the same VM comes back, `409` for the other body |
+| kills | 10% of the Firecracker processes get `kill -9` | the reconciler fails them as `process_died` |
+| churn | 20% deleted by three callers each while as many are created | deletes are idempotent, slots are reused |
+| crash | the service gets `kill -9` in a wave of creates, then restarts | no process or file is left, every VM that ran is charged |
+| again | N VMs after the restart, then `SIGTERM` | recovery works and shutdown stops every VM |
+| audit | the database is read again without the service | see below |
 
-The test does not take the service's word. Two checks come from outside. The clients keep their own record of every VM that they saw `running`: each of these must have a charge. The audit reads the database file with its own rules and reports anything wrong:
+Two checks do not take the service's word. The clients keep their own record of every VM they saw `running`, and each needs a charge. The audit reads the database with its own rules: no unfinished VM, events equal to history, every failure has a kind and a note, a charge for each VM that ran and none for the others, the right amounts, no file left in the work folder. A failed assertion prints the first failures with kind and note. The report goes to `logs/load/load_<N>_<time>.json`.
 
-- a VM that is not finished, or a step that is not allowed
-- events that differ from the history
-- a failure without one of the five kinds, or without a note
-- a VM that ran and has no charge, or a VM that never ran and has one
-- an amount that is not what the rule gives
-- a file left in the work folder
-
-The ramp, the kills, the crash and the shutdown also check the host: no process or file without a VM. A failed assertion prints the first failure events with their kind and note: the dashboard's answer to what broke. At the end the test writes `logs/load/load_<N>_<time>.json` with the ramp time, the latency of the clients, the refused requests, the boot phases, the failures by kind, the charges and the result of the audit.
-
-```bash
-source env.sh
-free -m; df -h ~                                   # the test guesses 64 MiB of memory and disk per VM
-RUN_CHAOS=1 MICROVM_ROOTFS=~/agent.ext4 LOAD_VMS=20 uv run pytest -m slow tests/test_load.py -s --basetemp=$HOME/pt
-RUN_CHAOS=1 MICROVM_ROOTFS=~/agent.ext4 uv run pytest -m slow tests/test_load.py -s --basetemp=$HOME/pt
-```
-
-The test skips, with the numbers, when the host has less memory or disk than the guess. `LOAD_FORCE=1` runs it anyway. To try other restore limits, set `MICROVM_RESTORE_CONCURRENCY` and `MICROVM_RESTORE_QUEUE` in the shell. The test passes them to the service.
-
-A restart ends every running VM: the VM processes belong to the service that started them, so recovery stops them and marks them `failed` with the kind `orphaned_by_restart`. The crash phase checks that this is clean. It does not check that the VMs survive.
+The test skips when free memory or disk is below its guess. `LOAD_FORCE=1` runs it anyway. A restart ends every running VM (`orphaned_by_restart`), so the crash phase checks that recovery is clean, not that VMs survive.
 
 ---
 
 ## 7. Performance
 
-### 7.1 Boot time
+Two hosts. **Mac:** UTM Ubuntu 24.04 arm64 on an M3 Pro, nested virtualization, 6 CPUs and 4.4 GB at first, later 10 CPUs and 12 GB. **Dell:** x86_64, Kubuntu 24.04, native KVM, 24 CPUs, about 120 GB of free memory. Same code, same image recipe, same settings.
 
-Median, in milliseconds, nested virtualization on an M3 Pro. Launch = spawn + socket + configure + start.
+### 7.1 Boot and restore on the Mac
+
+Median in ms. Launch = spawn + socket + configure + start.
 
 | run | copy_disk | launch | guest_ready | total |
 | --- | --- | --- | --- | --- |
 | Ubuntu image, default boot args | 722 | 29 | 9,506 | 10,309 |
 | Ubuntu image + `quiet loglevel=0` | 625 | 25 | 6,347 | 6,929 |
-| 64 MB minimal image + `quiet` | 113 | 47 | 919 | 1,076 |
+| minimal 64 MB image | 113 | 47 | 919 | 1,076 |
+| agent image (Alpine, python) | | | | 1,600 to 1,850 |
+| agent image, restored from a snapshot | 36 | 3 + 5 | 305 | 352 |
 
-The first real boot took 13.7 s. "Running" here means the guest's `/init` printed the ready marker, measured from the start of the boot to that line. It does not include the HTTP request itself.
+The kernel takes about 605 ms of a 1 s boot (72%), `/init` 30 ms, the rest is outside the guest clock. Eight experiments (a smaller image, no journal, `mitigations=off`, `random.trust_cpu=on`, 128 MiB) gave no measurable gain: the same control image varied by 167 ms between runs, more than any experiment. Each is a file in `benchmarks/` with its log in `logs/benchmarks/`. A normal boot cannot get under 500 ms here, so restore exists. Ten restores were all under 500 ms (slowest 387 ms). The first command after a restore takes about 300 ms (89% of the total) and the next ones 43 ms, against 3.4 ms in a VM that booted normally. Page faults of the lazily loaded memory explain part of it. The rest is open.
 
-### 7.2 Where `guest_ready` goes
+Control plane only, fake driver, 1,000,000 create-delete cycles with 200 workers on 2 cores: 2,590 cycles/s, create p50 42 ms and p99 72 ms, `GET` p99 0.09 ms at 1M rows, peak memory 109 MB, nothing leaked.
 
-`benchmarks/kernel_vs_init.py` boots an image whose `/init` prints `/proc/uptime` at three points. Median of 10 boots:
+### 7.2 Where the Mac stopped scaling
 
-| part | ms | share |
+`benchmarks/ramp_memory.py` starts restored VMs in batches of 5 and records host and per-VM numbers.
+
+- *6 CPUs, 4.4 GB.* Fine up to about 55 VMs. At 55 to 70 the host went to 0% idle, CPU per VM rose from 1 to 2% to 7 to 9%, `guest_ready` grew to 9.8 s, and then the agent timed out. Memory did not explain it (4 MiB of Pss per VM, 2.4 GB free at 60 VMs). Disk did not either (iowait 0 to 3%, the slow phase was `guest_ready`, not `copy_disk`). I think nested virtualization is the cause. It is not proven.
+- *10 CPUs, 12 GB.* 100 VMs started cleanly: batches of 1.4 to 2.1 s, host 89% idle, 7.8 GB free.
+- *100-VM load test on the Mac.* Failed: 59 to 61 of 100 VMs running, the rest `boot_timeout`. The cause was the admission race in 4 (about 97 VMs queued), not the CPU. It has not been repeated on the Mac with the fix.
+- *A burst of restores* (6 CPUs): 1 clone 358 ms, 4 clones 1,325 ms, 8 clones 2,834 ms, 16 clones 8,329 ms. About 3 clones per second up to 8, then lower. A private copy of the memory file changed nothing, and the disk was ruled out (`wa` at 0). This is why restores have a limit and a queue.
+
+### 7.3 Dell results
+
+`RUN_CHAOS=1 LOAD_VMS=100`, snapshots, network on, run twice (`logs/load/load_100_20261222_210245.json`, `..._221750.json`). Both passed with a clean audit and no process left (`pgrep firecracker` printed 0).
+
+| | run 1 | run 2 |
 | --- | --- | --- |
-| kernel, until `/init` starts | 605 | 72% |
-| `/init` itself (20 ms of it is the mounts) | 30 | 4% |
-| outside the guest clock | 208 | 25% |
-| `guest_ready` | 844 | |
+| 100 VMs started in | 1.8 s (55 per s) | 1.8 s (56 per s) |
+| requests refused as `overloaded` (retried) | 65 | 65 |
+| client latency p50, p99 | 0.88, 1.71 s | 0.87, 1.73 s |
+| `boot_ms` p50, p99 | 256, 585 | 210, 592 |
+| phases p50: queue, copy_disk, spawn, socket | 202, 16, 0.6, 4.8 | 159, 16, 0.6, 4.6 |
+| phases p50: restore, guest_ready, network | 5.8, 8.2, 16.6 | 5.8, 8.1, 16.6 |
+| command in each of 100 VMs p50, max | 2, 20 ms | 2, 12 ms |
+| `sync` in all 100 VMs at once, max | 12 ms | 8 ms |
+| restart, shutdown | 3.9 s, 0.5 s | 3.8 s, 0.5 s |
+| failures by kind | 110 `orphaned_by_restart`, 10 `process_died` | same |
+| charged VMs | 140 | 140 |
 
-"Outside" is what the guest clock cannot see: early boot before timekeeping starts, firecracker finishing guest setup, and the console text reaching the service. The stamps have 10 ms resolution.
+The failures are the test's own faults: the restart and the 10 kills. `benchmarks/ramp_memory.py` to 100 VMs on the Dell: batches of 5 in 0.1 s, the host 99% idle, one VM at most 1% of a core, 4 MiB of Pss per VM, 120 GB free. The slowest phase is the queue (150 to 200 ms), because only 3 restores run at once. With 24 cores `MICROVM_RESTORE_CONCURRENCY` can go higher. That is not measured yet.
 
-### 7.3 Experiments
+### 7.4 Mac and Dell side by side
 
-Each idea has its own file in `benchmarks/`, writing a log to `logs/benchmarks/` and a row to `summary.md`. `run_all.py` runs them in order with the control first and last. 2 warm-up boots and 10 measured per run. Total boot time, median in ms, from two full passes:
-
-| experiment | pass 1 | pass 2 |
+| | Mac (nested, 10 CPUs, 12 GB) | Dell (native, 24 CPUs) |
 | --- | --- | --- |
-| `control` (64 MB image, base args) | 953 | 1,120 |
-| `image_16mb_journal` | 1,007 | 1,015 |
-| `image_16mb_no_journal` | 1,078 | 1,061 |
-| `mitigations_off` | 979 | 1,032 |
-| `trust_cpu` (`random.trust_cpu=on`) | 986 | 1,046 |
-| `mitigations_and_trust_cpu` | 1,009 | 1,034 |
-| `mem_128` | 1,127 | 1,000 |
-| `control_again` | 1,076 | 1,049 |
+| `snapshot/load` | 5.4 ms | 5.8 ms |
+| copy of the disk | 36 ms | 16 ms |
+| restored VM ready (first answer from the agent) | 305 ms | 8 ms |
+| a command in a restored VM | 43 ms | 1 to 2 ms |
+| 100 VMs in batches of 5 (`ramp_memory.py`) | 1.4 to 2.1 s per batch | 0.1 s per batch |
+| host CPU during the ramp | 89% idle | 99% idle |
+| 100-VM load test | failed before the admission fix | passed, 100 VMs in 1.8 s |
+| memory per restored VM (Pss) | 4 MiB | 4 MiB |
 
-None of them is a measurable gain. The identical control gave 953, 1,076, 1,120 and 1,049, a spread of 167 ms that is wider than the spread of every experiment. `mem_128` was the slowest in one pass and the fastest in the next. The smaller image copies faster, but the copy time follows the OS cache, not the file size. Compare parts within a run, not totals across runs.
-
-### 7.4 Load test
-
-1,000,000 create-then-delete lifecycles, fake driver, 200 concurrent workers, on a 2-core machine. This measures the control plane only, not real VMs.
-
-```
-total time        386 s   (2,590 create+delete cycles/s)
-create latency    p50=42 ms  p99=72 ms
-delete latency    p50=31 ms  p99=55 ms
-GET by id         p99=0.09 ms   (at 1,000,000 rows)
-peak memory       109 MB        database size 430 MB
-```
-
-Throughput stayed flat from 5k to 1M and nothing leaked. The 42 ms is queueing, one core is the limit. The capacity check counts occupying VMs on every create. Throughput fell from about 3,700 to 2,200 creates/s going from 5k to 20k VMs running at once. That is fine under a cap of 100.
-
-### 7.5 Snapshot restore
-
-**Why restore is needed.** A normal boot cannot get under 500 ms here. The fastest image takes about 1,080 ms, and the agent image takes 1,600 to 1,850 ms. The kernel alone takes about 600 ms (7.2). Restore skips both the kernel boot and `/init`: a new Firecracker process loads the saved memory and CPU state of a VM that has already booted, and the VM continues where it was paused.
-
-`benchmarks/snapshot_restore.py` boots one VM from the agent image, pauses it, saves its state (`PUT /snapshot/create`) and copies its disk. It then restores it 12 times (2 warm-up) and times each phase until the agent answers over vsock. Run it with `--cold` to drop the page cache before each restore.
-
-```bash
-MICROVM_ROOTFS=~/agent.ext4 uv run python benchmarks/snapshot_restore.py --cold
-```
-
-Median, in milliseconds, 10 measured restores, nested virtualization on an M3 Pro, 1 vcpu and 128 MiB:
-
-| phase | warm cache | cold cache |
-| --- | --- | --- |
-| copy the disk | 36.5 | 24.4 |
-| start Firecracker (process to API socket) | 2.7 | 3.5 |
-| `snapshot/load` | 5.4 | 9.4 |
-| first command answered by the agent | 304.5 | 298.3 |
-| **total** | **351.6** | **335.4** |
-
-All 10 restores were under 500 ms in every run (slowest 387 ms). A normal boot of the same image took 1,633 to 1,857 ms. After dropping the cache, the first restore of one run took 550 ms, so a restore after a long idle time can be slower. The page cache must hold the memory file.
-
-**The open question.** The first command takes 298 ms, 89% of the total. The other phases add up to about 40 ms.
-
-**Hypothesis: lazy memory loading.** After a restore the guest memory is mapped from the snapshot file. Each page is read the first time the guest touches it. Under nested virtualization each such fault should be expensive. The benchmark reads the page-fault counter of the Firecracker process around each command.
-
-| observation | result |
-| --- | --- |
-| attempts before the agent answered | always 1: the guest was reachable at once, so this is not a retry delay |
-| first command | 298 ms, about 1,080 page faults (4 MB) |
-| the next three commands | 43 ms each, about 24 faults each |
-| a command in a normally booted VM | 3.3 to 3.6 ms from the third command (38 and 17 ms for the first two) |
-| warm cache against cold cache | about the same, so disk reads are not the cause |
-
-**Verdict: partly supported.** If every fault cost the same, 1,080 faults in 298 ms is at most 276 µs per fault. That is high, but possible when virtualization runs inside a virtual machine. The later commands do not fit: 24 faults at that price is 7 ms, and they take 43 ms, against 3.4 ms in a VM that booted normally. So page faults explain some of the first command, not all of it, and something else keeps a restored guest slow for more than one command. The fault counter also misses slow accesses that need no page fault in the Firecracker process.
-
-**No fix is applied yet.** The next measurement splits the first command into three times: connecting to the vsock socket, the guest's `OK` reply to `CONNECT` (guest kernel), and the reply to the command (the Python agent).
-
-| result | meaning | fix to try |
-| --- | --- | --- |
-| the `OK` reply is slow | the cost is in the guest kernel after the resume | look at guest timers and the vsock reset event |
-| the `OK` reply is fast, the command reply is slow | the cost is in the agent (threads, `fork`, `exec`) | start commands with fewer pages touched, or measure a lighter agent |
-| faults dominate after all | memory loading is the cost | the `Uffd` memory backend, with a helper that loads pages ahead of time |
-
-Total restore time is already under the 500 ms goal, so a fix is an optimisation, not a requirement.
-
-**Not in the service yet (now in 7.7).** The benchmark restores one VM at a time from fixed file paths. The service still boots cold. Before it can restore:
-
-- each VM needs its own disk file and vsock socket path (the snapshot remembers the paths it was made with)
-- a snapshot fixes the vcpus and memory, so there is one snapshot per size and other sizes still boot cold
-- the memory file must stay in the page cache, or the first restore after idle takes about 550 ms
-- the snapshot must be rebuilt when the image or the Firecracker binary changes
-
-### 7.6 Parallel clones
-
-The scale version needs many VMs at once. A snapshot remembers one disk path and one vsock path, so two restores from it would share both. `benchmarks/parallel_clones.py` tests how to give each clone its own, whether the clones stay isolated, and what a burst of restores costs.
-
-**How a clone gets its own disk and vsock.** Firecracker 1.18.0 accepts `vsock_override` in `PUT /snapshot/load`. It rejects `drive_overrides`, although one guide mentions it: the error message lists the accepted fields. What works:
-
-1. Copy the base disk to a file for the clone.
-2. Start a new Firecracker process. Load the snapshot with `resume_vm: false` and `vsock_override` set to the clone's socket path. The snapshot's original disk path must exist at this moment.
-3. Swap the disk with `PATCH /drives/rootfs` and `path_on_host`.
-4. Resume with `PATCH /vm` and `{"state": "Resumed"}`.
-
-**Isolation passes.** One clone wrote a file and read it back. A second clone from the same snapshot did not see the file. The checksum of the shared base disk did not change.
-
-**Results.** Median, in milliseconds, 6 CPUs, 1 vcpu and 128 MiB per clone. "Ready" is `snapshot/load` plus the first answer from the agent.
-
-| clones at once | wall time | copy_disk | ready | clones per second |
-| --- | --- | --- | --- | --- |
-| 1 | 358 | 17 | 340 | 2.8 |
-| 4 | 1,325 | 176 | 1,117 | 3.0 |
-| 8 | 2,834 | 162 | 2,292 | 2.8 |
-| 16 | 8,329 | 396 | 7,272 | 1.9 |
-
-Four clones at once do not take 340 ms each. They take about 3 times as long, so the work is close to serial. Throughput stays at about 3 clones per second up to 8 clones, then falls at 16.
-
-**What was ruled out.**
-
-| suspect | test | result |
-| --- | --- | --- |
-| the disk | `vmstat` during the bursts; the copy phase | `wa` stays at 0. The copy is 5% of the time at 16 clones |
-| one memory file shared by all clones | each clone gets its own copy (`--private-memory`) | no change: ready 1,093 ms at 4 clones and 2,165 ms at 8, against 1,117 and 2,292 |
-| too few CPUs | `vmstat` | at 8 and 16 clones the CPUs are full (idle 0, guest time 80 to 91%). At 4 clones they appear about half idle, and the clones are still 3 times slower |
-
-What remains is a shared resource in the nested virtualization layer (the benchmark runs Firecracker inside a UTM virtual machine on an M3). This is by elimination. It is not proven. To prove it, run the same burst on a host without nested virtualization.
-
-**What it means for the service.**
-
-- Bound the number of concurrent restores, and queue the rest. A request that waits for a slot costs less than every request slowing down together: 16 at once gave 8 s each.
-- Keep a warm pool of restored VMs, refilled at the sustainable rate of about 3 per second on this machine.
-- Do not copy the memory file for each VM. It costs 745 ms of copying at 8 clones and gains nothing.
-- The disk copy grows too, from 17 ms to 400 ms at 16 clones. Copy-on-write disks are the next step.
-- Keep the numbers in this section as "this machine". Real hardware may give a different limit.
-
-### 7.7 Restore in the service
-With `MICROVM_SNAPSHOT_SIZES=1x128` the driver starts a VM of that size from a snapshot. Any other size boots cold, as before.
-
-- **Build.** At startup the driver boots one VM, waits for its agent, pauses it and saves its state, memory and disk to `<workdir>/snapshots/<key>/`. The `ready` file is written last. A folder without it is a build that did not finish, and the driver builds it again.
-- **Key.** The folder name is a hash of the Firecracker version, the kernel and image (path, size, modification time), the boot arguments, the ready marker, the size and whether the network is on. If one changes, the driver builds a new snapshot. Old folders stay on disk.
-- **Restore.** Phases: `queue`, `copy_disk`, `spawn`, `socket`, `restore`, `guest_ready`, and `network` when the network is on. The driver loads the snapshot with the VM paused, points the drive at the VM's own disk copy, then resumes it. The VM is ready when its agent answers a command, because a restored VM prints nothing at the console.
-- **Limit on parallel restores.** 7.6 shows that a burst of restores is slower per VM than the same restores one after the other. `MICROVM_RESTORE_CONCURRENCY` restores run and the others wait in `queue`. `boot_ms` includes that wait.
-- **Overload.** The service counts the boots it has accepted. When that is `MICROVM_RESTORE_CONCURRENCY` + `MICROVM_RESTORE_QUEUE`, `POST /vms` for a size with a snapshot returns 503 with `Retry-After: 1`. The service does this before it stores the request, so the key stays free. A count in the driver (restores that wait) does not work: it moves only when a boot task reaches the queue, and 100 requests that arrive together are all accepted before the first task runs. The queue was then 97 deep, and the last VMs timed out at `BOOT_TIMEOUT`.
-- **Failure.** If the build fails, the driver logs the reason and boots that size cold. A restore that fails is a failed boot like any other: the key replays the failure.
-- **Memory file.** The driver reads it once at startup to keep it in the page cache (7.5).
-
-Not done yet: a copy-on-write disk (the disk copy still takes 24 ms for the agent image), a pool of VMs restored in advance, and more than one snapshot per size. A crash of the service during a build can leave the build's Firecracker process running. The reconciler does not look in the snapshot folder.
-
-**Disk and memory limit the VM count, not only boot time.** Every restored VM has its own disk file, and its memory grows as the guest touches pages. The files below count against the disk. On a RAM disk such as the 2.2 GB `/tmp` here they count against RAM too.
-
-| Resource | One VM (128 MiB, agent image) | 100 VMs |
-|---|---|---|
-| disk, full copy (`MICROVM_DISK=copy`) | 128 MB | 12.8 GB |
-| disk, sparse copy (`MICROVM_DISK=cp`) | a few MB to tens of MB | much less |
-| disk, copy-on-write (not built yet) | only the blocks the VM writes | very little |
-| memory | grows with use, up to 128 MiB | up to 12.8 GB |
-| snapshot, once | 128 MiB memory file, 128 MB base disk | same |
-
-Found while running `test_restore.py`: eight runs left test folders in `/tmp`, each with a snapshot (about 256 MB), and then `Disk quota exceeded` stopped the copies. What follows from it:
-
-- put `MICROVM_WORKDIR` on a real disk, and run the tests with `--basetemp=$HOME/pt`
-- use `MICROVM_DISK=cp` with snapshots until copy-on-write disks exist. The snapshot build uses the same setting
-- set `MAX_LIVE` from the free disk and RAM of the host. It is only a count today (see the limits)
-- `tests/test_restore.py` uses the sparse copy and starts at most six VMs at once, so a small disk still passes
-
-Tests: `tests/test_restore.py` (real VMs). It checks the median start time under 500 ms, isolation between restored VMs, six restores at once, cleanup after `stop`, and that the snapshot is built once.
+The restore call itself costs the same on both. Everything after the guest resumes is 30 to 40 times faster on the Dell, and the burst limit of the Mac (about 3 restores per second) does not appear. The Mac figures for one VM are measured one at a time, the Dell figures under a burst of 100 with the network on, so the table favours the Mac if anything. The gap cannot be assigned to one cause. Native against nested KVM, arm64 against x86_64, 10 against 24 CPUs and 12 against 120 GB all changed at once. To remove the CPU count, run `ramp_memory.py` on the Dell under `taskset -c 0-5`. Cold boots on the Dell have not been measured.
 
 ---
 
-## 8. Troubleshooting
+## 8. Moving from arm64 to x86
 
-Every failure appears in the `POST` response (`error`) and in the VM's history.
+The service, the agent (Python), the API and the tests are the same on both. Only the files that depend on the machine differ.
+
+| item | arm64 (Mac, UTM) | x86_64 (Dell) |
+| --- | --- | --- |
+| KVM | nested: KVM inside a UTM VM (EL2) | native VT-x on bare metal (`systemd-detect-virt` prints `none`). A WSL2 or VM host would be nested again |
+| Firecracker, kernel | `...-aarch64` release, kernel from `.../aarch64/` | `...-x86_64`, kernel from `.../x86_64/`. Same version `6.1.188` |
+| agent image | `guest/build.sh` builds Alpine for `uname -m` | the same script builds x86 Alpine. An image or a snapshot from one architecture does not boot on the other |
+| guest reset | the console shows `KVM_SYSTEM_EVENT` | no such line: the guest resets through the keyboard controller (`reboot=k`) and Firecracker exits with code 0 |
+| CI runner | `ubuntu-24.04-arm` | `ubuntu-24.04` |
+
+One thing broke on the move. The hint "check that MICROVM_ROOTFS is the agent image" appeared only when the console showed `KVM_SYSTEM_EVENT`, which exists on arm64 only. On x86 `test_image_without_agent_fails_with_a_hint` failed. The hint now also appears when Firecracker exits with code 0 before the guest is ready. The other 261 tests passed unchanged. The kernel check for `VIRTIO_NET` and the steps of a new host are in `setup_x86_linux.md`.
+
+A snapshot depends on the Firecracker version, the kernel and the image, and the key (4) includes all three. A new host builds its own and never uses a copied one.
+
+---
+
+## 9. Troubleshooting
+
+Every failure shows in the `POST` response (`error`) and in the VM's history.
 
 | error or symptom | cause |
 | --- | --- |
 | `cannot start : Permission denied` | `FIRECRACKER_BIN` is empty or wrong in that shell |
-| `copying the disk failed: No such file` | a placeholder path left in `MICROVM_ROOTFS` |
-| `Disk quota exceeded` | `MICROVM_WORKDIR` is on a RAM disk (`/tmp` here is 2.2 GB) |
-| `guest never printed '...' within Ns` | the boot is slower than `MICROVM_READY_TIMEOUT`, or the marker does not match what `/init` prints |
-| `kernel file cannot be opened: No such file or directory` | wrong kernel path. Relative paths resolve from where firecracker was started |
-| `Unable to create the virtio block device` | the rootfs file does not exist |
-| `Error creating KVM object: Permission denied` | the user cannot open `/dev/kvm` (see 5.1) |
-| the same failure again after fixing the cause | a failed key replays its failure: retry with a new key |
-| `boot_ms` about 50, no `boot phases` note | running on the fake driver |
+| `copying the disk failed: No such file` | a placeholder path in `MICROVM_ROOTFS` |
+| `Disk quota exceeded` | `MICROVM_WORKDIR` is on a RAM disk. Run tests with `--basetemp=$HOME/pt` |
+| `guest never printed '...' within Ns` | the boot is slower than `MICROVM_READY_TIMEOUT`, or the marker does not match `/init` |
+| `firecracker exited with code 0 during boot ... the guest restarted itself` | the image has no `/init` or agent. Check `MICROVM_ROOTFS` |
+| `kernel file cannot be opened` | wrong kernel path |
+| `Error creating KVM object: Permission denied` | the user cannot open `/dev/kvm` |
+| `the bridge mvmbr0 does not exist` | run `sudo net/setup.sh`. It must run again after a reboot |
+| `Open tap device failed ... Resource busy` | a leftover Firecracker holds that tap. `pgrep -af firecracker` |
+| a VM has no internet and its route is right | `ufw` drops forwarded traffic, or `net.ipv4.ip_forward` is 0 |
+| `boot_timeout` on many VMs at once | too many VMs starting. Check `refused_overloaded` in `/metrics` and the restore queue |
+| the same failure again after fixing the cause | a failed key replays its failure. Use a new key |
+| `boot_ms` about 50, no `boot phases` note | the fake driver is running |
 
 Purge everything: stop the service, kill leftover `firecracker` processes, delete `microvm.db*` and the contents of `MICROVM_WORKDIR`.
 
 ---
 
-## 9. Limits
+## 10. Limits
 
-- inside a VM you can run commands (`exec`), but there is no file transfer. The busybox-only image has no agent: `exec` needs an image from `guest/build.sh` and `MICROVM_VSOCK=1`
-- the agent runs commands as root inside the guest with no resource limits (no memory or process cap per command). The VM boundary is the isolation
-- orphaned processes inside a guest are never reaped: fine for short-lived VMs
-- one service process: `BOOTS` and `STOPS` are in memory. The database still prevents a double create, but a duplicate arriving mid-boot on another worker would not wait for the first
-- the capacity check is a `COUNT(*)` over the VMs that hold a slot, not over all VMs. Measured on a sandbox: about 25 µs with 100 occupied VMs (also with a million finished rows), and about 2.7 ms with 100,000. A boot takes over 1,000 ms, so this does not matter at the target size
-- `DELETE` on a `failed` VM does not retry its cleanup. The reconciler retries it at the next pass
-- every worker would run the reconciler. This is safe (compare-and-set) but wasteful. A leader lease fixes it
-- a reconciler pass scans `/proc` once, so it grows with the number of processes on the host
-- a service restart ends every running VM. The service does not take over the microVMs of the process that died
-- the `events` table only grows. There is no retention: a job that deletes old events is needed for a service that runs for months. The dashboard reads the last 1000 boots and 20 failures, so it stays fast
-- the dashboard has no login. Put it behind the network, a proxy, or add authentication before it leaves a private network
-- the charges are written, but nothing pays them. There is no invoice, no currency, no rate by plan, and the prices are placeholders
-- `MAX_LIVE` is a count. It does not check the host's memory, CPU or free disk. 100 VMs with full disk copies need about 12.8 GB of disk (7.7)
-- the network is one flat bridge. A VM can use another VM's address, and every VM can reach every other. It suits one user with one cluster. Several users need a bridge for each group
-- the network is IPv4 only, with no bandwidth limit per VM. The pool size is the limit on VMs with a network
-- the taps, the bridge and the rules are gone after a reboot until `net/setup.sh` runs again
-- boot is about 1 s on the nested setup, of which the kernel is about 600 ms
-- a restore needs `MICROVM_SNAPSHOT_SIZES` (7.7) and covers only the sizes listed there. Other sizes boot cold, so `POST /vms` takes 1 to 2 s for them
-- real VMs have been run one at a time, not 100 at once
-- no metrics endpoint or dashboard: boot phases exist only in each VM's history
+- the agent runs commands as root in the guest with no per-command memory or process limit. The VM is the boundary. Orphaned processes in a guest are not reaped
+- no file transfer between the host and a VM, and no SSH server in the image
+- one service process: `BOOTS` and `STOPS` are in memory. A duplicate that arrives mid-boot on another worker would not wait for the first. Every worker would run the reconciler (safe, but wasteful)
+- a restart ends every running VM. The service does not take over the processes of the one that died
+- `MAX_LIVE` is a count. It does not look at free memory or disk. With full disk copies 100 VMs need about 12.8 GB. Use `MICROVM_DISK=cp`, or a copy-on-write disk (not built)
+- restore covers only the sizes in `MICROVM_SNAPSHOT_SIZES`. Other sizes boot cold in 1 to 2 s. A crash during a snapshot build can leave its Firecracker running, and the reconciler does not look in `snapshots`
+- `MAX_CONCURRENT_EXEC=6` is a guess. On the nested Mac, 30 commands at once gave p50 1.4 s against 40 ms alone. It is not tuned for the Dell
+- the network is one flat bridge. A VM can use another VM's address, and every VM can reach every other. It is IPv4 only, with no bandwidth limit per VM. The pool size limits the VMs with a network. It suits one user with one cluster
+- `DELETE` on a `failed` VM does not retry its cleanup. The reconciler does, at its next pass. A pass scans `/proc` once
+- the `events` table only grows. A long-running service needs a retention job. The dashboard reads the last 1000 boots, so it stays fast
+- the dashboard and `/ui` have no login. Keep them on a private network
+- charges are written but nothing bills them. The prices are placeholders
+- the capacity check is a `COUNT(*)` over the VMs that hold a slot: about 25 µs at 100 and 2.7 ms at 100,000
 
 ## License
 
