@@ -64,10 +64,11 @@ class Handle:
     reader: asyncio.Task | None = None
 
 
-def guest_reset_hint(console: str) -> str:
-    """Firecracker exits with code 0 when the guest asks for a reset. A kernel panic does that with panic=1,
-    so the exit code alone says nothing. Name the usual cause: an image without the agent."""
-    if "KVM_SYSTEM_EVENT" not in console:
+def guest_reset_hint(console: str, exit_code: int | None = None) -> str:
+    """Firecracker exits with code 0 when the guest asks for a reset. A kernel panic does that with panic=1.
+    On arm64 the console shows KVM_SYSTEM_EVENT. On x86 it does not, so exit code 0 counts too.
+    Name the usual cause: an image without the agent."""
+    if "KVM_SYSTEM_EVENT" not in console and exit_code != 0:
         return ""
     return (" | the guest restarted itself: the kernel panicked or init exited before the agent was ready. "
             "Check that MICROVM_ROOTFS is the agent image (it must contain /init and the agent), "
@@ -348,7 +349,7 @@ class FirecrackerDriver:
             return
         if exited in done:
             raise DriverError(f"firecracker exited with code {handle.proc.returncode} during boot: {self._tail(handle)}"
-                              + guest_reset_hint(handle.buffer))
+                              + guest_reset_hint(handle.buffer, handle.proc.returncode))
         raise DriverError(f"guest never printed {self._ready_marker!r} within {self._ready_timeout}s: {self._tail(handle)}")
 
     # A snapshot is the saved state of a VM that has booted and has its agent running: CPU state,

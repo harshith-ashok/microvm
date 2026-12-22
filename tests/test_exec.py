@@ -217,6 +217,8 @@ def test_hint_names_a_guest_reset():
     line = "[anonymous-instance:fc_vcpu 0] Received KVM_SYSTEM_EVENT: type: 2, event: [0]"
     assert "MICROVM_ROOTFS" in guest_reset_hint(line)
     assert guest_reset_hint("login: ") == ""
+    assert "MICROVM_ROOTFS" in guest_reset_hint("", 0)       # x86 has no KVM_SYSTEM_EVENT line
+    assert guest_reset_hint("", 1) == ""
 
 
 @real
