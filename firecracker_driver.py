@@ -8,6 +8,7 @@ Everything one VM owns lives in one work directory, named after its id:
     <workdir>/<id>.pid    the process id      <workdir>/<id>.log    the serial console (kept for debugging
                                                                     only if KEEP_LOGS is set)
     <workdir>/<id>.vsock  host side of the vsock device, only when vsock is on (used by exec)
+    <workdir>/<id>.net    the index of the VM's tap in the pool, only when the network is on
 
 With snapshots on, a VM of a known size is not booted. It is restored from a snapshot of a VM that has
 already booted. The snapshots live in <workdir>/snapshots/<key>/. They are not VMs and have no id.
@@ -25,11 +26,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from network import NetConfig, TapPool, guest_script, info_for, interface_request, restore_override
 from shellwire import ShellSession
 
 log = logging.getLogger("microvm")
 
 READY_MARKER = "login:"
+AGENT_READY_MARKER = "microvm-ready"                      # what guest/agent.py prints when it listens
 AGENT_PORT = 5000                                      # the guest agent listens here (guest/agent.c)
 GUEST_CID = 3
 EXEC_CONNECT_TIMEOUT = 5.0                             # least wait for the guest to accept a connection, in seconds
@@ -78,7 +81,7 @@ class FirecrackerDriver:
                  wait_for: str = "console", disk_strategy: str = "copy", keep_logs: bool = False,
                  ready_marker: str = READY_MARKER, vsock: bool = False,
                  snapshot_sizes: tuple[tuple[int, int], ...] = (), restore_concurrency: int = 3,
-                 restore_queue: int = 32) -> None:
+                 restore_queue: int = 32, net: TapPool | None = None) -> None:
         if wait_for not in ("console", "started"):
             raise ValueError("wait_for must be 'console' or 'started'")
         if disk_strategy not in ("copy", "cp"):
@@ -97,7 +100,11 @@ class FirecrackerDriver:
         self._snapshot_sizes = snapshot_sizes                  # (vcpus, mem_mib) pairs that get a snapshot
         self._snapshots: dict[tuple[int, int], Path] = {}      # the sizes whose snapshot is ready
         self._restore_slots = asyncio.Semaphore(restore_concurrency)
+        self._restore_concurrency = restore_concurrency
         self._restore_queue = restore_queue
+        if net is not None and not vsock:
+            raise ValueError("the network needs vsock: the host sets the address of the guest through its agent")
+        self._net = net
         self._queued = 0                                       # restores that wait for a slot
         self._restoring = 0                                    # restores that hold a slot
         self._handles: dict[str, Handle] = {}
@@ -106,6 +113,11 @@ class FirecrackerDriver:
     @classmethod
     def from_env(cls) -> "FirecrackerDriver":
         env = os.environ
+        net = None
+        if env.get("MICROVM_NET") == "1":
+            net = TapPool(NetConfig.from_env(env))
+            net.check_host()
+            net.adopt(Path(env.get("MICROVM_WORKDIR", "/tmp/microvm")))      # taps of VMs that an earlier service left behind
         return cls(
             binary=env.get("FIRECRACKER_BIN", "firecracker"),
             kernel=env["MICROVM_KERNEL"],
@@ -116,11 +128,13 @@ class FirecrackerDriver:
             disk_strategy=env.get("MICROVM_DISK", "copy"),
             keep_logs=env.get("MICROVM_KEEP_LOGS") == "1",
             boot_args=env.get("MICROVM_BOOT_ARGS", "keep_bootcon console=ttyS0 reboot=k panic=1"),
-            ready_marker=env.get("MICROVM_READY_MARKER", READY_MARKER),
+            # An image with the agent (it needs vsock) prints AGENT_READY_MARKER. Only a plain image prints "login:".
+            ready_marker=env.get("MICROVM_READY_MARKER", AGENT_READY_MARKER if env.get("MICROVM_VSOCK") == "1" else READY_MARKER),
             vsock=env.get("MICROVM_VSOCK") == "1",
             snapshot_sizes=parse_sizes(env.get("MICROVM_SNAPSHOT_SIZES", "")),
             restore_concurrency=int(env.get("MICROVM_RESTORE_CONCURRENCY", "3")),
             restore_queue=int(env.get("MICROVM_RESTORE_QUEUE", "32")),
+            net=net,
         )
 
 
@@ -145,7 +159,7 @@ class FirecrackerDriver:
             return await self._restore(vm_id, snapshot)
         return await self._cold_boot(vm_id, vcpus, mem_mib)
 
-    async def _cold_boot(self, vm_id: str, vcpus: int, mem_mib: int) -> dict[str, float]:
+    async def _cold_boot(self, vm_id: str, vcpus: int, mem_mib: int, configure_net: bool = True) -> dict[str, float]:
         phases: dict[str, float] = {}
         t = time.perf_counter()
 
@@ -174,6 +188,9 @@ class FirecrackerDriver:
                                                  "is_root_device": True, "is_read_only": False}, handle)
         if self._vsock:
             await self._put(sock, "/vsock", {"guest_cid": GUEST_CID, "uds_path": str(self._path(vm_id, "vsock"))}, handle)
+        index = self._take_tap(vm_id)
+        if index is not None:
+            await self._put(sock, "/network-interfaces/eth0", interface_request(self._net.config, index), handle)
         lap("configure")
         await self._put(sock, "/actions", {"action_type": "InstanceStart"}, handle)
         lap("instance_start")
@@ -181,7 +198,35 @@ class FirecrackerDriver:
         if self._wait_for == "console":
             await self._wait_for_ready(handle)
             lap("guest_ready")
+            if index is not None and configure_net:
+                await self._configure_network(vm_id, index)
+                lap("network")
         return phases
+
+    def _net_key(self, vm_id: str) -> str:
+        return str(self._path(vm_id, "net"))
+
+    def _take_tap(self, vm_id: str) -> int | None:
+        """Give the VM a tap and write its index to a file, so that a new service finds it. None when the network is off."""
+        if self._net is None:
+            return None
+        index = self._net.take(self._net_key(vm_id))
+        self._path(vm_id, "net").write_text(str(index))
+        return index
+
+    async def _configure_network(self, vm_id: str, index: int) -> None:
+        """Set the address, the route, DNS and the name inside the guest, through its agent."""
+        result = await self.exec(vm_id, guest_script(self._net.config, index, vm_id), 10.0)
+        if result.get("exit_code") != 0 or result.get("timed_out"):
+            detail = (result.get("stderr") or result.get("stdout") or "no output").strip()[:300]
+            raise DriverError(f"setting the guest network failed: {detail}. Does the image have `ip`? Alpine does")
+
+    def net_info(self, vm_id: str) -> dict | None:
+        """The address of the VM, or None when the network is off or the VM has no tap."""
+        if self._net is None:
+            return None
+        index = self._net.index_of(self._net_key(vm_id))
+        return None if index is None else info_for(self._net.config, index).as_dict()
 
     async def _spawn(self, vm_id: str) -> Handle:
         """Start a Firecracker process for this VM. It has no VM yet: the API socket takes the configuration."""
@@ -324,11 +369,18 @@ class FirecrackerDriver:
         """What the dashboard shows about restores."""
         return {"restore_queue_depth": self._queued, "restores_running": self._restoring,
                 "restore_queue_limit": self._restore_queue, "snapshot_sizes_ready": len(self._snapshots),
-                "snapshot_sizes_wanted": len(self._snapshot_sizes)}
+                "snapshot_sizes_wanted": len(self._snapshot_sizes),
+                **({"taps_in_use": self._net.in_use(), "taps_total": self._net.config.pool_size} if self._net else {})}
 
-    def overloaded(self) -> bool:
-        """True when so many restores wait for a slot that the service must refuse new VMs."""
-        return self._queued >= self._restore_queue
+    def max_boots(self, vcpus: int, mem_mib: int) -> int | None:
+        """The most VMs that may be starting at one time. More would wait so long in the restore queue that they
+        time out, so the service refuses them with 503 before it stores anything. None: this size has no limit,
+        because a VM that boots from the kernel does not wait for a restore slot.
+        The service counts the boots it has accepted. The driver cannot: its own counter moves only when
+        a boot task reaches the queue, and a burst of requests is accepted before that happens."""
+        if (vcpus, mem_mib) in self._snapshots:
+            return self._restore_concurrency + self._restore_queue
+        return None
 
     async def _ensure_snapshot(self, vcpus: int, mem_mib: int) -> Path:
         folder = self._work / "snapshots" / await self._snapshot_key(vcpus, mem_mib)
@@ -364,7 +416,7 @@ class FirecrackerDriver:
             return [path, info.st_size, info.st_mtime_ns]
 
         material = json.dumps([version, stamp(self._kernel), stamp(self._rootfs), self._boot_args,
-                               self._ready_marker, vcpus, mem_mib])
+                               self._ready_marker, vcpus, mem_mib, self._net is not None])
         return hashlib.sha256(material.encode()).hexdigest()[:8]
 
     async def _build_snapshot(self, folder: Path, vcpus: int, mem_mib: int) -> None:
@@ -372,9 +424,9 @@ class FirecrackerDriver:
         builder = FirecrackerDriver(binary=self._binary, kernel=self._kernel, rootfs=self._rootfs,
                                     workdir=str(folder), boot_args=self._boot_args, socket_wait=self._socket_wait,
                                     ready_timeout=max(self._ready_timeout, 30.0), ready_marker=self._ready_marker,
-                                    disk_strategy=self._disk_strategy, vsock=True)
+                                    disk_strategy=self._disk_strategy, vsock=True, net=self._net)
         try:
-            await builder._cold_boot("b", vcpus, mem_mib)
+            await builder._cold_boot("b", vcpus, mem_mib, configure_net=False)      # each clone gets its own address when it starts
             try:
                 await builder.exec("b", "true", 10.0)
             except DriverError as exc:
@@ -422,17 +474,24 @@ class FirecrackerDriver:
             lap("spawn")
             await self._wait_for_socket(sock, handle)
             lap("socket")
-            # Load the VM paused, give it its own disk and vsock path, then resume it.
-            await self._request(sock, "PUT", "/snapshot/load", {
+            # Load the VM paused, give it its own disk, vsock path and tap, then resume it.
+            index = self._take_tap(vm_id)
+            body = {
                 "snapshot_path": str(folder / "state"),
                 "mem_backend": {"backend_path": str(folder / "mem"), "backend_type": "File"},
                 "vsock_override": {"uds_path": str(self._path(vm_id, "vsock"))},
-                "resume_vm": False}, handle)
+                "resume_vm": False}
+            if index is not None:
+                body["network_overrides"] = restore_override(self._net.config, index)
+            await self._request(sock, "PUT", "/snapshot/load", body, handle)
             await self._request(sock, "PATCH", "/drives/rootfs", {"drive_id": "rootfs", "path_on_host": str(disk)}, handle)
             await self._request(sock, "PATCH", "/vm", {"state": "Resumed"}, handle)
             lap("restore")
             await self._wait_for_agent(vm_id, handle)
             lap("guest_ready")
+            if index is not None:
+                await self._configure_network(vm_id, index)
+                lap("network")
         finally:
             self._restoring -= 1
             self._restore_slots.release()
@@ -467,8 +526,10 @@ class FirecrackerDriver:
                     handle.reader.cancel()
         else:
             await self._kill_orphan(vm_id)
-        for ext in ("sock", "ext4", "pid") + (() if self._keep_logs else ("log",)):
+        for ext in ("sock", "ext4", "pid", "net") + (() if self._keep_logs else ("log",)):
             self._path(vm_id, ext).unlink(missing_ok=True)
+        if self._net is not None:
+            self._net.give_back(self._net_key(vm_id))                  # the tap is free again
         for leftover in self._work.glob(f"{vm_id}.vsock*"):      # the device also makes <id>.vsock_<port> files
             leftover.unlink(missing_ok=True)
 
@@ -507,7 +568,7 @@ class FirecrackerDriver:
         ids = self._alive_ids()
         for file in self._work.iterdir():
             stem, _, ext = file.name.partition(".")
-            if (ext in ("sock", "ext4", "pid") or ext.startswith("vsock")) and ID_PATTERN.match(stem):
+            if (ext in ("sock", "ext4", "pid", "net") or ext.startswith("vsock")) and ID_PATTERN.match(stem):
                 ids.add(stem)
         return ids
 

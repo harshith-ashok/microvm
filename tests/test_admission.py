@@ -110,8 +110,7 @@ async def test_endpoint_returns_503_when_line_full(env, monkeypatch):
         return {"exit_code": 0, "stdout": "", "stderr": "", "timed_out": False, "duration_ms": 1.0}
 
     monkeypatch.setattr(env.driver, "exec", slow_exec)
-    first = asyncio.create_task(env.client.post(
-        f"/vms/{vm}/exec", {"cmd": "true"}))
+    first = asyncio.create_task(env.client.post(f"/vms/{vm}/exec", {"cmd": "true"}))
     await started.wait()
     second = await env.client.post(f"/vms/{vm}/exec", {"cmd": "true"})
     assert second.status_code == 503 and second.headers["retry-after"] == "1"
@@ -120,3 +119,37 @@ async def test_endpoint_returns_503_when_line_full(env, monkeypatch):
     assert (await first).status_code == 200
     after = await env.client.post(f"/vms/{vm}/exec", {"cmd": "true"})
     assert after.status_code == 200 and gate.running == 0
+
+
+async def test_a_burst_cannot_get_past_the_limit_on_starting_vms(env, monkeypatch):
+    # 40 requests come at the same moment and each boot takes a while. Only 10 may be accepted. The others get 503.
+    # The limit counts accepted boots. A counter that moves later, when a boot reaches its queue, lets the whole burst in.
+    env.driver.latency = 0.3
+    monkeypatch.setattr(env.driver, "max_boots", lambda vcpus, mem: 10, raising=False)
+    answers = await asyncio.gather(*(env.client.post("/vms", {}, key=new_key()) for _ in range(40)))
+    codes = sorted(a.status_code for a in answers)
+    assert codes.count(201) == 10 and codes.count(503) == 30
+    assert len((await env.client.get("/vms")).json()["vms"]) == 10         # a refused request stored nothing
+    again = await asyncio.gather(*(env.client.post("/vms", {}, key=new_key()) for _ in range(10)))
+    assert all(a.status_code == 201 for a in again)                         # the slots are free again
+
+
+async def test_the_same_key_after_a_refusal_makes_a_vm(env, monkeypatch):
+    env.driver.latency = 0.2
+    limit = {"n": 0}
+    monkeypatch.setattr(env.driver, "max_boots", lambda vcpus, mem: limit["n"], raising=False)
+    refused = await env.client.post("/vms", {}, key="retry-me")
+    assert refused.status_code == 503
+    limit["n"] = 5
+    retried = await env.client.post("/vms", {}, key="retry-me")
+    assert retried.status_code == 201 and retried.json()["state"] == "running"
+
+
+def test_the_driver_allows_slots_plus_queue_for_a_snapshot_size_only(tmp_path):
+    from pathlib import Path
+    from firecracker_driver import FirecrackerDriver
+    drv = FirecrackerDriver(binary="x", kernel="x", rootfs="x", workdir=str(tmp_path), vsock=True,
+                            snapshot_sizes=((1, 128),), restore_concurrency=2, restore_queue=5)
+    assert drv.max_boots(1, 128) is None                  # no snapshot yet: the VM boots from the kernel
+    drv._snapshots[(1, 128)] = Path(".")
+    assert drv.max_boots(1, 128) == 7 and drv.max_boots(1, 256) is None

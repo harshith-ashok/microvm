@@ -22,8 +22,8 @@ SIZE = (1, 128)
 
 
 async def test_overloaded_driver_returns_503(env, monkeypatch):
-    # The driver says that too many restores wait. The service refuses and stores nothing.
-    monkeypatch.setattr(env.driver, "overloaded", lambda: True, raising=False)
+    # The driver allows no VM to start at once. The service refuses and stores nothing.
+    monkeypatch.setattr(env.driver, "max_boots", lambda vcpus, mem: 0, raising=False)
     r = await env.client.post("/vms", {}, key=new_key())
     assert r.status_code == 503 and r.headers.get("retry-after") == "1"
     assert (await env.client.get("/vms")).json()["vms"] == []

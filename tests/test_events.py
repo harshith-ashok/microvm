@@ -183,7 +183,7 @@ async def test_refusals_are_counted(env, monkeypatch):
     monkeypatch.setattr(main, "COUNTERS", main.collections.Counter())
     await running_vm(env)
     assert (await env.client.post("/vms", {}, key=new_key())).status_code == 503
-    monkeypatch.setattr(env.driver, "overloaded", lambda: True, raising=False)
+    monkeypatch.setattr(env.driver, "max_boots", lambda vcpus, mem: 0, raising=False)
     assert (await env.client.post("/vms", {}, key=new_key())).status_code == 503
     counters = (await env.client.get("/dashboard/data")).json()["counters"]
     assert counters == {"refused_capacity": 1, "refused_overloaded": 1}

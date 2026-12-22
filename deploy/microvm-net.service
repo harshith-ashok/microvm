@@ -1,0 +1,24 @@
+# Makes the bridge, the taps and the firewall rules at boot. They do not survive a reboot.
+#
+# Root runs these scripts, so they must not sit where your user can change them. Install root-owned copies:
+#
+#     sudo install -m 755 -o root -g root net/setup.sh /usr/local/sbin/microvm-net-setup
+#     sudo install -m 755 -o root -g root net/teardown.sh /usr/local/sbin/microvm-net-teardown
+#     sudo cp deploy/microvm-net.service /etc/systemd/system/      (set OWNER below to your user name first)
+#     sudo systemctl daemon-reload && sudo systemctl enable --now microvm-net
+#
+# After you change net/setup.sh, install the copy again.
+[Unit]
+Description=microVM network (bridge, taps, firewall)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=OWNER=harshith
+ExecStart=/usr/local/sbin/microvm-net-setup
+ExecStop=/usr/local/sbin/microvm-net-teardown
+
+[Install]
+WantedBy=multi-user.target

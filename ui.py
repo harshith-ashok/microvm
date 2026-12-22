@@ -229,7 +229,7 @@ function draw() {
   if (!live.length) { box.appendChild(el("p", "no live VMs", "muted")); }
   else {
     const t = el("table"), head = el("tr");
-    ["VM", "state", "vCPUs", "MiB", "boot ms", "age", ""].forEach((h, i) => head.appendChild(el("th", h, i >= 2 && i <= 5 ? "num" : "")));
+    ["VM", "state", "address", "vCPUs", "MiB", "boot ms", "age", ""].forEach((h, i) => head.appendChild(el("th", h, i >= 3 && i <= 6 ? "num" : "")));
     const thead = el("thead"); thead.appendChild(head); t.appendChild(thead);
     const body = el("tbody");
     const now = Date.now() / 1000;
@@ -237,6 +237,7 @@ function draw() {
       const row = el("tr", undefined, vm.id === picked ? "picked" : "");
       const idCell = el("td"); idCell.appendChild(el("code", vm.id)); row.appendChild(idCell);
       const stateCell = el("td"); stateCell.appendChild(el("span", vm.state, "badge " + vm.state)); row.appendChild(stateCell);
+      const addressCell = el("td"); if (vm.net) addressCell.appendChild(el("code", vm.net.ip)); row.appendChild(addressCell);
       row.appendChild(el("td", vm.vcpus, "num"));
       row.appendChild(el("td", vm.mem_mib, "num"));
       row.appendChild(el("td", vm.boot_ms === null ? "" : Math.round(vm.boot_ms), "num"));
